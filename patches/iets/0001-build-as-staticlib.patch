@@ -1,0 +1,48 @@
+diff --git a/Cargo.toml b/Cargo.toml
+index d202b17..5be7757 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -3,6 +3,10 @@ name = "iets"
+ version = "0.3.0"
+ license = "LGPL-2.1-or-later"
+ edition = "2024"
++[lib]
++name = "iets"
++crate-type = ["rlib", "staticlib"]
++
+ [[bin]]
+ name = "iets"
+ path = "src/main.rs"
+@@ -54,8 +58,8 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
+ rustls-native-certs = "0.8"
+ # the CA roots when the machine has none (src/fetch/roots.rs)
+ webpki-roots = "1"
+-mimalloc = "0.1"
+-libmimalloc-sys = { version = "0.1", features = ["extended"] }
++mimalloc = { version = "0.1", optional = true }
++libmimalloc-sys = { version = "0.1", features = ["extended"], optional = true }
+ 
+ [target.'cfg(windows)'.dependencies]
+ windows-sys = { version = "0.61", features = [
+@@ -82,7 +86,7 @@ protox = "0.10"
+ opt-level = 3
+ lto = "thin"
+ codegen-units = 16
+-panic = "abort"
++panic = "unwind"
+ debug = 1
+ [profile.bench]
+ inherits = "release"
+diff --git a/src/eval/mod.rs b/src/eval/mod.rs
+index f6c4ce8..f31d4df 100644
+--- a/src/eval/mod.rs
++++ b/src/eval/mod.rs
+@@ -3748,7 +3748,7 @@ impl Evaluator {
+             crate::builtins::text::regex_cache_len()
+         );
+         // SAFETY: a null argument prints to stderr.
+-        #[cfg(not(target_os = "wasi"))]
++        #[cfg(all(not(target_os = "wasi"), feature = "libmimalloc-sys"))]
+         unsafe {
+             libmimalloc_sys::mi_stats_print(ptr::null_mut())
+         };

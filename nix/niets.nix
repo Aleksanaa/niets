@@ -25,7 +25,7 @@ let
 
   nixComponents = basePackageSets.nixComponents.overrideScope (
     final: prev: {
-      nix-cli = prev.nix-cli.overrideAttrs (old: {
+      nix-expr = prev.nix-expr.overrideAttrs (old: {
         buildInputs = (old.buildInputs or [ ]) ++ [ iets-lib ];
         mesonFlags = (old.mesonFlags or [ ]) ++ [ "-Diets=enabled" ];
       });

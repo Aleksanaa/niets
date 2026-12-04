@@ -1,0 +1,404 @@
+diff --git a/src/libexpr/eval.cc b/src/libexpr/eval.cc
+index 8a37611..a5fbd29 100644
+--- a/src/libexpr/eval.cc
++++ b/src/libexpr/eval.cc
+@@ -1,6 +1,7 @@
+ #include "nix/expr/eval.hh"
+ #include "nix/expr/eval-error.hh"
+ #include "nix/expr/eval-settings.hh"
++#include "nix/expr/niets-iets.hh"
+ #include "nix/expr/primops.hh"
+ #include "nix/expr/print-options.hh"
+ #include "nix/expr/symbol-table.hh"
+@@ -1174,6 +1175,19 @@ void EvalState::evalFile(const SourcePath & path, Value & v, bool mustBeTrivial)
+         return;
+     }
+ 
++#if NIETS_HAS_IETS
++    if (mustBeTrivial && !settings.restrictEval) {
++        Value vIets;
++        if (niets::tryEvalFile(*this, *resolvedPath, vIets)) {
++            Value * vCached = allocValue();
++            *vCached = vIets;
++            fileEvalCache->try_emplace(*resolvedPath, vCached);
++            v = vIets;
++            return;
++        }
++    }
++#endif
++
+     Value * vExpr;
+     // FIXME: put ExprParseFile on the stack instead of the heap once
+     // https://github.com/NixOS/nix/pull/13930 is merged. That will ensure
+diff --git a/src/libexpr/include/nix/expr/meson.build b/src/libexpr/include/nix/expr/meson.build
+index 7334b42..b79ce7d 100644
+--- a/src/libexpr/include/nix/expr/meson.build
++++ b/src/libexpr/include/nix/expr/meson.build
+@@ -25,6 +25,7 @@ headers = [ config_pub_h ] + files(
+   'gc-small-vector.hh',
+   'get-drvs.hh',
+   'json-to-value.hh',
++  'niets-iets.hh',
+   'nixexpr.hh',
+   'parser-state.hh',
+   'primops.hh',
+diff --git a/src/libexpr/include/nix/expr/niets-iets.hh b/src/libexpr/include/nix/expr/niets-iets.hh
+new file mode 100644
+index 0000000..52a4922
+--- /dev/null
++++ b/src/libexpr/include/nix/expr/niets-iets.hh
+@@ -0,0 +1,42 @@
++#pragma once
++///@file
++
++#include "nix/expr/config.hh"
++
++#include <string_view>
++
++namespace nix {
++
++class EvalState;
++struct SourcePath;
++struct Value;
++
++namespace niets {
++
++bool hasIets();
++const char * ietsVersion();
++
++/**
++ * Attempt to handle a Nix CLI invocation using the embedded iets Rust
++ * evaluator. Returns 0 if handled (with `*exitCode` set), or 1 to fall back
++ * to official Nix in-process.
++ */
++int tryIetsCli(int argc, char ** argv, int * exitCode);
++
++/**
++ * Evaluate a Nix file using the embedded iets evaluator and construct `v`
++ * directly in `state.mem` with no intermediate serialization.
++ * Returns true on success, false to fall back to libnixexpr's C++ evaluator.
++ */
++bool tryEvalFile(EvalState & state, const SourcePath & path, Value & v);
++
++/**
++ * Evaluate a Nix expression string using the embedded iets evaluator and
++ * construct `v` directly in `state.mem` with no intermediate serialization.
++ * Returns true on success, false to fall back to libnixexpr's C++ evaluator.
++ */
++bool tryEvalExpr(EvalState & state, std::string_view expr, Value & v);
++
++} // namespace niets
++
++} // namespace nix
+diff --git a/src/libexpr/meson.build b/src/libexpr/meson.build
+index 05cf047..9746ff2 100644
+--- a/src/libexpr/meson.build
++++ b/src/libexpr/meson.build
+@@ -97,6 +97,12 @@ cpuid = dependency('libcpuid', 'cpuid', required : false)
+ configdata_priv.set('HAVE_LIBCPUID', cpuid.found().to_int())
+ deps_private += cpuid
+ 
++iets = dependency('iets-embed', required : get_option('iets'))
++if iets.found()
++  deps_private += iets
++endif
++configdata_pub.set10('NIETS_HAS_IETS', iets.found())
++
+ config_priv_h = configure_file(
+   configuration : configdata_priv,
+   output : 'expr-config-private.hh',
+@@ -160,6 +166,7 @@ sources = files(
+   'function-trace.cc',
+   'get-drvs.cc',
+   'json-to-value.cc',
++  'niets-iets.cc',
+   'nixexpr.cc',
+   'paths.cc',
+   'primops.cc',
+diff --git a/src/libexpr/meson.options b/src/libexpr/meson.options
+index 847bb21..54afb19 100644
+--- a/src/libexpr/meson.options
++++ b/src/libexpr/meson.options
+@@ -3,3 +3,10 @@ option(
+   type : 'feature',
+   description : 'enable garbage collection in the Nix expression evaluator (requires Boehm GC)',
+ )
++
++option(
++  'iets',
++  type : 'feature',
++  value : 'auto',
++  description : 'Embed the iets Rust evaluator inside libnixexpr for accelerated evaluation',
++)
+diff --git a/src/libexpr/niets-iets.cc b/src/libexpr/niets-iets.cc
+new file mode 100644
+index 0000000..886d8e9
+--- /dev/null
++++ b/src/libexpr/niets-iets.cc
+@@ -0,0 +1,243 @@
++#include "nix/expr/niets-iets.hh"
++
++#include "nix/expr/attr-set.hh"
++#include "nix/expr/eval-settings.hh"
++#include "nix/expr/eval.hh"
++#include "nix/store/globals.hh"
++#include "nix/util/canon-path.hh"
++#include "nix/util/source-path.hh"
++
++#include <cstdint>
++#include <cstring>
++#include <string>
++
++#if NIETS_HAS_IETS
++extern "C" {
++
++struct NietsValueSink
++{
++    void * ctx;
++    void (*mk_null)(void * ctx, void * dst);
++    void (*mk_bool)(void * ctx, void * dst, int val);
++    void (*mk_int)(void * ctx, void * dst, int64_t val);
++    void (*mk_float)(void * ctx, void * dst, double val);
++    int (*mk_string)(void * ctx, void * dst, const uint8_t * ptr, size_t len);
++    int (*mk_path)(void * ctx, void * dst, const uint8_t * ptr, size_t len);
++    void * (*list_begin)(void * ctx, size_t len);
++    void * (*list_elem)(void * ctx, void * list, size_t idx);
++    void (*list_finish)(void * ctx, void * dst, void * list);
++    void (*list_abort)(void * ctx, void * list);
++    void * (*attrs_begin)(void * ctx, size_t len);
++    void * (*attrs_insert)(void * ctx, void * attrs, const uint8_t * name_ptr, size_t name_len);
++    void (*attrs_finish)(void * ctx, void * dst, void * attrs);
++    void (*attrs_abort)(void * ctx, void * attrs);
++};
++
++const char * niets_iets_version(void);
++int niets_try_iets(int argc, char ** argv, int * exit_code);
++int niets_eval_file(
++    const char * path,
++    int pure,
++    const char * system,
++    const NietsValueSink * sink,
++    void * dst);
++int niets_eval_expr(
++    const char * expr,
++    int pure,
++    const char * system,
++    const NietsValueSink * sink,
++    void * dst);
++}
++
++namespace {
++
++using namespace nix;
++
++void sinkMkNull(void *, void * dst)
++{
++    static_cast<Value *>(dst)->mkNull();
++}
++
++void sinkMkBool(void *, void * dst, int val)
++{
++    static_cast<Value *>(dst)->mkBool(val != 0);
++}
++
++void sinkMkInt(void *, void * dst, int64_t val)
++{
++    static_cast<Value *>(dst)->mkInt(val);
++}
++
++void sinkMkFloat(void *, void * dst, double val)
++{
++    static_cast<Value *>(dst)->mkFloat(val);
++}
++
++int sinkMkString(void * ctx, void * dst, const uint8_t * ptr, size_t len)
++{
++    if (len > 0 && std::memchr(ptr, '\0', len) != nullptr)
++        return 1;
++    auto & state = *static_cast<EvalState *>(ctx);
++    static_cast<Value *>(dst)->mkString(std::string_view(reinterpret_cast<const char *>(ptr), len), state.mem);
++    return 0;
++}
++
++int sinkMkPath(void * ctx, void * dst, const uint8_t * ptr, size_t len)
++{
++    if (len == 0 || std::memchr(ptr, '\0', len) != nullptr)
++        return 1;
++    auto & state = *static_cast<EvalState *>(ctx);
++    auto sv = std::string_view(reinterpret_cast<const char *>(ptr), len);
++    static_cast<Value *>(dst)->mkPath(state.rootPath(CanonPath(sv)), state.mem);
++    return 0;
++}
++
++void * sinkListBegin(void * ctx, size_t len)
++{
++    auto & state = *static_cast<EvalState *>(ctx);
++    return new ListBuilder(state.buildList(len));
++}
++
++void * sinkListElem(void * ctx, void * list, size_t idx)
++{
++    auto & state = *static_cast<EvalState *>(ctx);
++    auto & lb = *static_cast<ListBuilder *>(list);
++    Value * elem = state.allocValue();
++    lb[idx] = elem;
++    return elem;
++}
++
++void sinkListFinish(void *, void * dst, void * list)
++{
++    auto * lb = static_cast<ListBuilder *>(list);
++    static_cast<Value *>(dst)->mkList(*lb);
++    delete lb;
++}
++
++void sinkListAbort(void *, void * list)
++{
++    delete static_cast<ListBuilder *>(list);
++}
++
++void * sinkAttrsBegin(void * ctx, size_t len)
++{
++    auto & state = *static_cast<EvalState *>(ctx);
++    return new BindingsBuilder(state.buildBindings(len));
++}
++
++void * sinkAttrsInsert(void * ctx, void * attrs, const uint8_t * name_ptr, size_t name_len)
++{
++    if (name_len > 0 && std::memchr(name_ptr, '\0', name_len) != nullptr)
++        return nullptr;
++    auto & state = *static_cast<EvalState *>(ctx);
++    auto & bb = *static_cast<BindingsBuilder *>(attrs);
++    auto sym = state.symbols.create(std::string_view(reinterpret_cast<const char *>(name_ptr), name_len));
++    return &bb.alloc(sym);
++}
++
++void sinkAttrsFinish(void *, void * dst, void * attrs)
++{
++    auto * bb = static_cast<BindingsBuilder *>(attrs);
++    static_cast<Value *>(dst)->mkAttrs(*bb);
++    delete bb;
++}
++
++void sinkAttrsAbort(void *, void * attrs)
++{
++    delete static_cast<BindingsBuilder *>(attrs);
++}
++
++NietsValueSink makeSink(EvalState & state)
++{
++    return NietsValueSink{
++        .ctx = &state,
++        .mk_null = sinkMkNull,
++        .mk_bool = sinkMkBool,
++        .mk_int = sinkMkInt,
++        .mk_float = sinkMkFloat,
++        .mk_string = sinkMkString,
++        .mk_path = sinkMkPath,
++        .list_begin = sinkListBegin,
++        .list_elem = sinkListElem,
++        .list_finish = sinkListFinish,
++        .list_abort = sinkListAbort,
++        .attrs_begin = sinkAttrsBegin,
++        .attrs_insert = sinkAttrsInsert,
++        .attrs_finish = sinkAttrsFinish,
++        .attrs_abort = sinkAttrsAbort,
++    };
++}
++
++} // namespace
++#endif
++
++namespace nix::niets {
++
++bool hasIets()
++{
++#if NIETS_HAS_IETS
++    return true;
++#else
++    return false;
++#endif
++}
++
++const char * ietsVersion()
++{
++#if NIETS_HAS_IETS
++    return niets_iets_version();
++#else
++    return "";
++#endif
++}
++
++int tryIetsCli(int argc, char ** argv, int * exitCode)
++{
++#if NIETS_HAS_IETS
++    return niets_try_iets(argc, argv, exitCode);
++#else
++    (void) argc;
++    (void) argv;
++    (void) exitCode;
++    return 1;
++#endif
++}
++
++bool tryEvalFile(EvalState & state, const SourcePath & path, Value & v)
++{
++#if NIETS_HAS_IETS
++    if (state.settings.restrictEval)
++        return false;
++    auto localPath = path.accessor->getPhysicalPath(path.path);
++    if (!localPath)
++        return false;
++    auto pathStr = localPath->string();
++    auto sys = settings.thisSystem.get();
++    auto sink = makeSink(state);
++    return niets_eval_file(pathStr.c_str(), state.settings.pureEval ? 1 : 0, sys.c_str(), &sink, &v) == 0;
++#else
++    (void) state;
++    (void) path;
++    (void) v;
++    return false;
++#endif
++}
++
++bool tryEvalExpr(EvalState & state, std::string_view expr, Value & v)
++{
++#if NIETS_HAS_IETS
++    if (state.settings.restrictEval)
++        return false;
++    std::string exprStr(expr);
++    auto sys = settings.thisSystem.get();
++    auto sink = makeSink(state);
++    return niets_eval_expr(exprStr.c_str(), state.settings.pureEval ? 1 : 0, sys.c_str(), &sink, &v) == 0;
++#else
++    (void) state;
++    (void) expr;
++    (void) v;
++    return false;
++#endif
++}
++
++} // namespace nix::niets
+diff --git a/src/libexpr/register-library-versions.cc b/src/libexpr/register-library-versions.cc
+index 7332c63..21d6525 100644
+--- a/src/libexpr/register-library-versions.cc
++++ b/src/libexpr/register-library-versions.cc
+@@ -5,6 +5,7 @@
+ #include "nix/util/fmt.hh"
+ 
+ #include "nix/expr/config.hh"
++#include "nix/expr/niets-iets.hh"
+ 
+ #if NIX_USE_BOEHMGC
+ #  include <gc/gc.h>
+@@ -12,6 +13,10 @@
+ 
+ namespace nix {
+ 
++#if NIETS_HAS_IETS
++static RegisterLibraryVersion rIets{"iets", []() { return std::string(niets::ietsVersion()); }};
++#endif
++
+ #if NIX_USE_BOEHMGC
+ static std::string libgcVersion()
+ {

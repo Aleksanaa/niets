@@ -23,6 +23,7 @@ let
     strictDeps = true;
     doCheck = false;
     cargoExtraArgs = "--lib";
+    RUSTFLAGS = "-C relocation-model=pic";
     IETS_FALLBACK_PATH = lib.makeBinPath [ gitMinimal ];
   };
 

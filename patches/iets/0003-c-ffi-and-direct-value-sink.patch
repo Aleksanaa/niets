@@ -1,0 +1,457 @@
+diff --git a/src/ffi.rs b/src/ffi.rs
+new file mode 100644
+index 0000000..1f979cc
+--- /dev/null
++++ b/src/ffi.rs
+@@ -0,0 +1,438 @@
++//! C FFI entry points for embedding `iets` inside `libnixexpr` (`niets`).
++//!
++//! - [`niets_try_iets`]: fast-path CLI dispatch for `nix`, `nix-instantiate`,
++//!   `nix-build`, and `nix-shell`. Dispatches directly to `cli::classic::*` so
++//!   unused native `iets` CLI/docs/completion/plumbing code is stripped at link
++//!   time. Unwinds cleanly back to official Nix in-process on fallback.
++//! - [`niets_eval_file`] / [`niets_eval_expr`]: evaluates directly into a
++//!   caller-provided [`NietsValueSink`] callback table with zero intermediate
++//!   serialization or extra copies.
++
++use std::env;
++use std::ffi::{CStr, OsStr, c_char, c_int, c_void};
++use std::os::unix::ffi::OsStrExt;
++use std::panic::{self, AssertUnwindSafe};
++use std::path::Path;
++use std::sync::atomic::Ordering;
++use std::thread::Builder;
++
++use crate::api::{self, EvalArgs, Input, MAIN_STACK};
++use crate::cli::classic;
++use crate::eval::{EvalConfig, Evaluator};
++use crate::runtime::Word;
++use crate::runtime::value::Value as View;
++use crate::session::{self, Exit, Session};
++use crate::settings::{self, NixFallback};
++use crate::{argv, ignored, lint, log, sys};
++
++const VERSION_CSTR: &str = concat!(env!("CARGO_PKG_VERSION"), "\0");
++
++/// Returns the embedded `iets` version as a null-terminated UTF-8 C string.
++#[unsafe(no_mangle)]
++pub extern "C" fn niets_iets_version() -> *const c_char {
++    VERSION_CSTR.as_ptr().cast()
++}
++
++fn env_truthy(name: &str) -> bool {
++    env::var_os(name).is_some_and(|v| !v.is_empty() && v != "0" && v != "false")
++}
++
++/// Attempts to handle a Nix CLI invocation using the embedded `iets` evaluator.
++///
++/// # Safety
++/// `argv_ptr` must point to an array of at least `argc` valid NUL-terminated C
++/// strings, and `exit_code` (when non-null) must be valid for writes.
++///
++/// # Return value
++/// - `0`: `iets` handled the command; `*exit_code` contains the process exit code.
++/// - `1`: `iets` deferred to official Nix; the caller should run Nix normally.
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn niets_try_iets(
++    argc: c_int,
++    argv_ptr: *const *const c_char,
++    exit_code: *mut c_int,
++) -> c_int {
++    if env_truthy("NIETS_DISABLE") || env::var_os("NIX_GET_COMPLETIONS").is_some() {
++        return 1;
++    }
++    if let Some(store_dir) = env::var_os("NIX_STORE_DIR")
++        && store_dir != "/nix/store"
++    {
++        return 1;
++    }
++    if argc <= 0 || argv_ptr.is_null() {
++        return 1;
++    }
++
++    // SAFETY: caller guarantees `argv_ptr` has `argc` valid C string pointers.
++    let raw_args = unsafe { std::slice::from_raw_parts(argv_ptr, argc as usize) };
++    if raw_args[0].is_null() {
++        return 1;
++    }
++    // SAFETY: `raw_args[0]` is a non-null C string from `main(argc, argv)`.
++    let argv0_bytes = unsafe { CStr::from_ptr(raw_args[0]) }.to_bytes();
++    let argv0 = OsStr::from_bytes(argv0_bytes);
++
++    let mut args = Vec::with_capacity(raw_args.len().saturating_sub(1));
++    for &p in &raw_args[1..] {
++        if p.is_null() {
++            return 1;
++        }
++        // SAFETY: each element of `argv` is a valid C string.
++        let bytes = unsafe { CStr::from_ptr(p) }.to_bytes();
++        args.push(argv::encode(OsStr::from_bytes(bytes).to_os_string()));
++    }
++
++    let name = match Path::new(argv0).file_name().and_then(OsStr::to_str) {
++        Some("nix") => match args.first().map(String::as_str) {
++            None
++            | Some(
++                "__build-remote"
++                | "__dump-cli"
++                | "__dump-language"
++                | "__dump-xp-features"
++                | "--help"
++                | "-h"
++                | "help"
++                | "--version"
++                | "version",
++            ) => return 1,
++            _ => "nix",
++        },
++        Some(n @ ("nix-instantiate" | "nix-build" | "nix-shell")) => {
++            if args.iter().any(|a| a == "--help" || a == "--version") {
++                return 1;
++            }
++            n
++        }
++        _ => return 1,
++    };
++
++    let trace_fallback = env_truthy("NIETS_TRACE_FALLBACK");
++    sys::tty::restore_sigpipe();
++
++    let result = {
++        let session = Session::new();
++        session.log.write_to_stderr();
++        session.catch_exit.store(true, Ordering::Relaxed);
++        session.embed_fallback.store(true, Ordering::Relaxed);
++        let _entered = session.enter();
++        if !trace_fallback {
++            ignored::hush();
++        }
++        panic::catch_unwind(AssertUnwindSafe(move || {
++            let (args, options) = match settings::take_options(&args) {
++                Ok(a) => a,
++                Err(_) => session::fallback_unwind(),
++            };
++            if let Some(i) = args.iter().position(|a| a == "--log-format") {
++                let _ = log::set_format(args.get(i + 1).map_or("", String::as_str));
++            }
++            log::show_progress();
++            if settings::fallback_forced().unwrap_or(false) {
++                session::fallback_unwind();
++            }
++            if session.load_settings(&options).is_err() {
++                session::fallback_unwind();
++            }
++            if session.settings().nix_fallback == NixFallback::Always {
++                session::fallback_unwind();
++            }
++            session
++                .log
++                .progress
++                .set_hidden(!session.settings().progress);
++            log::set_classic();
++
++            let joined = Builder::new()
++                .stack_size(MAIN_STACK)
++                .spawn(session::bind(move || match name {
++                    "nix-instantiate" => classic::instantiate::main(&args),
++                    "nix-build" => classic::build::main(&args),
++                    "nix-shell" => classic::shell::main(&args),
++                    _ => classic::nix::main(&args),
++                }))
++                .expect("spawn evaluator thread")
++                .join();
++
++            match joined {
++                Ok(code) => code,
++                Err(p) => {
++                    if p.is::<session::Fallback>() {
++                        panic::resume_unwind(p);
++                    }
++                    match p.downcast::<Exit>() {
++                        Ok(e) => session::exit(e.0),
++                        Err(_) => 1,
++                    }
++                }
++            }
++        }))
++    };
++
++    match result {
++        Ok(code) => {
++            if !exit_code.is_null() {
++                // SAFETY: caller guarantees `exit_code` is writable when non-null.
++                unsafe { *exit_code = code };
++            }
++            0
++        }
++        Err(p) => {
++            if p.is::<session::Fallback>() {
++                return 1;
++            }
++            if let Ok(e) = p.downcast::<Exit>() {
++                if !exit_code.is_null() {
++                    // SAFETY: caller guarantees `exit_code` is writable when non-null.
++                    unsafe { *exit_code = e.0 };
++                }
++                return 0;
++            }
++            1
++        }
++    }
++}
++
++/// Callback vtable for materializing an `iets` value directly into `libnixexpr`
++/// (`nix::Value`) with no intermediate serialization.
++#[repr(C)]
++pub struct NietsValueSink {
++    pub ctx: *mut c_void,
++    pub mk_null: unsafe extern "C" fn(ctx: *mut c_void, dst: *mut c_void),
++    pub mk_bool: unsafe extern "C" fn(ctx: *mut c_void, dst: *mut c_void, val: c_int),
++    pub mk_int: unsafe extern "C" fn(ctx: *mut c_void, dst: *mut c_void, val: i64),
++    pub mk_float: unsafe extern "C" fn(ctx: *mut c_void, dst: *mut c_void, val: f64),
++    pub mk_string: unsafe extern "C" fn(
++        ctx: *mut c_void,
++        dst: *mut c_void,
++        ptr: *const u8,
++        len: usize,
++    ) -> c_int,
++    pub mk_path: unsafe extern "C" fn(
++        ctx: *mut c_void,
++        dst: *mut c_void,
++        ptr: *const u8,
++        len: usize,
++    ) -> c_int,
++    pub list_begin: unsafe extern "C" fn(ctx: *mut c_void, len: usize) -> *mut c_void,
++    pub list_elem: unsafe extern "C" fn(ctx: *mut c_void, list: *mut c_void, idx: usize) -> *mut c_void,
++    pub list_finish: unsafe extern "C" fn(ctx: *mut c_void, dst: *mut c_void, list: *mut c_void),
++    pub list_abort: unsafe extern "C" fn(ctx: *mut c_void, list: *mut c_void),
++    pub attrs_begin: unsafe extern "C" fn(ctx: *mut c_void, len: usize) -> *mut c_void,
++    pub attrs_insert: unsafe extern "C" fn(
++        ctx: *mut c_void,
++        attrs: *mut c_void,
++        name_ptr: *const u8,
++        name_len: usize,
++    ) -> *mut c_void,
++    pub attrs_finish: unsafe extern "C" fn(ctx: *mut c_void, dst: *mut c_void, attrs: *mut c_void),
++    pub attrs_abort: unsafe extern "C" fn(ctx: *mut c_void, attrs: *mut c_void),
++}
++
++unsafe fn emit_word(
++    ev: &mut Evaluator,
++    w: Word,
++    sink: &NietsValueSink,
++    dst: *mut c_void,
++) -> bool {
++    let Ok(w) = ev.force(w) else {
++        return false;
++    };
++    match w.view() {
++        View::Null => {
++            // SAFETY: caller guarantees valid sink callbacks and `dst`.
++            unsafe { (sink.mk_null)(sink.ctx, dst) };
++            true
++        }
++        View::Bool(b) => {
++            // SAFETY: caller guarantees valid sink callbacks and `dst`.
++            unsafe { (sink.mk_bool)(sink.ctx, dst, c_int::from(b)) };
++            true
++        }
++        View::Int(i) => {
++            // SAFETY: caller guarantees valid sink callbacks and `dst`.
++            unsafe { (sink.mk_int)(sink.ctx, dst, i) };
++            true
++        }
++        View::Float(f) => {
++            // SAFETY: caller guarantees valid sink callbacks and `dst`.
++            unsafe { (sink.mk_float)(sink.ctx, dst, f) };
++            true
++        }
++        View::String(s) => {
++            if !s.ctx.is_empty() {
++                return false;
++            }
++            // SAFETY: `s.bytes` is borrowed directly from `iets`'s arena for the call duration.
++            unsafe { (sink.mk_string)(sink.ctx, dst, s.bytes.as_ptr(), s.bytes.len()) == 0 }
++        }
++        View::Path(p) => {
++            // SAFETY: `p.path` is borrowed directly from `iets`'s arena for the call duration.
++            unsafe { (sink.mk_path)(sink.ctx, dst, p.path.as_ptr(), p.path.len()) == 0 }
++        }
++        View::List(l) => {
++            let cells = l.cells();
++            // SAFETY: caller guarantees valid sink callbacks.
++            let list = unsafe { (sink.list_begin)(sink.ctx, cells.len()) };
++            if list.is_null() {
++                return false;
++            }
++            for (idx, cell) in cells.iter().enumerate() {
++                let Ok(elem_word) = ev.force_cell(cell) else {
++                    // SAFETY: releases the in-progress list builder on failure.
++                    unsafe { (sink.list_abort)(sink.ctx, list) };
++                    return false;
++                };
++                // SAFETY: `idx < cells.len()`.
++                let elem_dst = unsafe { (sink.list_elem)(sink.ctx, list, idx) };
++                if elem_dst.is_null() || !unsafe { emit_word(ev, elem_word, sink, elem_dst) } {
++                    // SAFETY: releases the in-progress list builder on failure.
++                    unsafe { (sink.list_abort)(sink.ctx, list) };
++                    return false;
++                }
++            }
++            // SAFETY: finishes and attaches the list to `dst`.
++            unsafe { (sink.list_finish)(sink.ctx, dst, list) };
++            true
++        }
++        View::Attrs(a) => {
++            let attrs = a.attrs();
++            // SAFETY: caller guarantees valid sink callbacks.
++            let builder = unsafe { (sink.attrs_begin)(sink.ctx, attrs.len()) };
++            if builder.is_null() {
++                return false;
++            }
++            for attr in attrs {
++                let Ok(val_word) = ev.force_cell(&attr.cell) else {
++                    // SAFETY: releases the in-progress attrs builder on failure.
++                    unsafe { (sink.attrs_abort)(sink.ctx, builder) };
++                    return false;
++                };
++                let name = ev.interner.name(attr.sym);
++                // SAFETY: `name` is borrowed from `ev.interner` for the call duration.
++                let val_dst = unsafe {
++                    (sink.attrs_insert)(sink.ctx, builder, name.as_ptr(), name.len())
++                };
++                if val_dst.is_null() || !unsafe { emit_word(ev, val_word, sink, val_dst) } {
++                    // SAFETY: releases the in-progress attrs builder on failure.
++                    unsafe { (sink.attrs_abort)(sink.ctx, builder) };
++                    return false;
++                }
++            }
++            // SAFETY: finishes and attaches the attrset to `dst`.
++            unsafe { (sink.attrs_finish)(sink.ctx, dst, builder) };
++            true
++        }
++        View::Lambda(_) | View::PrimOp(_) | View::PrimOpApp(_) => false,
++    }
++}
++
++unsafe fn eval_input_into_sink(
++    input: Input,
++    pure: bool,
++    system: Option<&str>,
++    sink: &NietsValueSink,
++    dst: *mut c_void,
++) -> c_int {
++    if env_truthy("NIETS_DISABLE") {
++        return 1;
++    }
++    if let Some(store_dir) = env::var_os("NIX_STORE_DIR")
++        && store_dir != "/nix/store"
++    {
++        return 1;
++    }
++
++    let ok = panic::catch_unwind(AssertUnwindSafe(move || {
++        let session = Session::new();
++        session.catch_exit.store(true, Ordering::Relaxed);
++        session.embed_fallback.store(true, Ordering::Relaxed);
++        let _entered = session.enter();
++        ignored::hush();
++
++        let mut cfg = EvalConfig::new()
++            .session(session.clone())
++            .pure(pure)
++            .lints(lint::Config::off());
++        if let Some(sys) = system
++            && !sys.is_empty()
++        {
++            cfg = cfg.system(sys);
++        }
++        let mut ev = cfg.build();
++        let args = EvalArgs {
++            input: Some(input),
++            pure: Some(pure),
++            workers: 1,
++            no_tracing_cache: true,
++            ..EvalArgs::new()
++        };
++        let Ok(w) = api::evaluate(&mut ev, args) else {
++            return false;
++        };
++        // SAFETY: caller guarantees `sink` and `dst` are valid for this call.
++        unsafe { emit_word(&mut ev, w, sink, dst) }
++    }))
++    .unwrap_or(false);
++
++    if ok { 0 } else { 1 }
++}
++
++/// Evaluates a Nix file directly into `dst` through `sink` with zero
++/// intermediate serialization. Returns `0` on success or `1` to fall back.
++///
++/// # Safety
++/// `path`, `sink`, and `dst` must be non-null and valid; `system` may be null.
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn niets_eval_file(
++    path: *const c_char,
++    pure: c_int,
++    system: *const c_char,
++    sink: *const NietsValueSink,
++    dst: *mut c_void,
++) -> c_int {
++    if path.is_null() || sink.is_null() || dst.is_null() {
++        return 1;
++    }
++    // SAFETY: caller guarantees valid C strings and sink pointer.
++    let path_os = OsStr::from_bytes(unsafe { CStr::from_ptr(path) }.to_bytes()).to_os_string();
++    let sys_str = if system.is_null() {
++        None
++    } else {
++        // SAFETY: caller guarantees valid C string when non-null.
++        unsafe { CStr::from_ptr(system) }.to_str().ok()
++    };
++    // SAFETY: `sink` checked non-null above.
++    unsafe { eval_input_into_sink(Input::File(argv::encode(path_os)), pure != 0, sys_str, &*sink, dst) }
++}
++
++/// Evaluates a Nix expression directly into `dst` through `sink` with zero
++/// intermediate serialization. Returns `0` on success or `1` to fall back.
++///
++/// # Safety
++/// `expr`, `sink`, and `dst` must be non-null and valid; `system` may be null.
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn niets_eval_expr(
++    expr: *const c_char,
++    pure: c_int,
++    system: *const c_char,
++    sink: *const NietsValueSink,
++    dst: *mut c_void,
++) -> c_int {
++    if expr.is_null() || sink.is_null() || dst.is_null() {
++        return 1;
++    }
++    // SAFETY: caller guarantees valid C strings and sink pointer.
++    let Ok(expr_str) = (unsafe { CStr::from_ptr(expr) }).to_str() else {
++        return 1;
++    };
++    let sys_str = if system.is_null() {
++        None
++    } else {
++        // SAFETY: caller guarantees valid C string when non-null.
++        unsafe { CStr::from_ptr(system) }.to_str().ok()
++    };
++    // SAFETY: `sink` checked non-null above.
++    unsafe { eval_input_into_sink(Input::Expr(expr_str.to_owned()), pure != 0, sys_str, &*sink, dst) }
++}
+diff --git a/src/lib.rs b/src/lib.rs
+index 20e2f92..ff07e1b 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -23,6 +23,8 @@ pub mod error;
+ pub mod eval;
+ pub mod events;
+ pub mod fetch;
++#[cfg(not(target_os = "wasi"))]
++pub mod ffi;
+ pub(crate) mod flake;
+ pub mod ignored;
+ pub mod jobs;

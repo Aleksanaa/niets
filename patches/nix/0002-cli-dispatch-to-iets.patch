@@ -1,0 +1,68 @@
+diff --git a/src/nix/main.cc b/src/nix/main.cc
+index c3ee28a..4295f5b 100644
+--- a/src/nix/main.cc
++++ b/src/nix/main.cc
+@@ -27,6 +27,7 @@
+ #include "self-exe.hh"
+ #include "crash-handler.hh"
+ #include "cli-config-private.hh"
++#include "nix/expr/niets-iets.hh"
+ 
+ #include <sys/types.h>
+ #include <nlohmann/json.hpp>
+@@ -542,6 +543,11 @@ void mainWrapped(int argc, char ** argv)
+         return;
+ 
+     if (args.showVersion) {
++        if (niets::hasIets() && verbosity <= lvlInfo) {
++            std::cout << fmt("%1% (Niets, like Nix; iets %2%) %3%", programName, niets::ietsVersion(), nixVersion)
++                      << std::endl;
++            return;
++        }
+         printVersion(programName);
+         return;
+     }
+@@ -602,6 +608,17 @@ void mainWrapped(int argc, char ** argv)
+ 
+ int main(int argc, char ** argv)
+ {
++    if (nix::niets::hasIets()) {
++#ifndef _WIN32
++        if (!(argc > 0 && argv[0] == nix::chrootHelperName))
++#endif
++        {
++            int ietsExitCode = 0;
++            if (nix::niets::tryIetsCli(argc, argv, &ietsExitCode) == 0) {
++                return ietsExitCode;
++            }
++        }
++    }
+     // The CLI has a more detailed version than the libraries; see nixVersion.
+     nix::nixVersion = NIX_CLI_VERSION;
+     return nix::handleExceptions(argv[0], [&]() { nix::mainWrapped(argc, argv); });
+diff --git a/src/nix/version.cc b/src/nix/version.cc
+index c1b1c52..4af49d7 100644
+--- a/src/nix/version.cc
++++ b/src/nix/version.cc
+@@ -2,7 +2,9 @@
+ #include "nix/main/shared.hh"
+ #include "nix/store/globals.hh"
+ #include "nix/util/library-versions.hh"
++#include "nix/expr/niets-iets.hh"
+ 
++#include <iostream>
+ #include <nlohmann/json.hpp>
+ 
+ namespace nix {
+@@ -38,6 +40,11 @@ struct CmdVersion : Command, MixJSON
+             };
+             printJSON(j);
+         } else {
++            if (niets::hasIets() && verbosity <= lvlInfo) {
++                std::cout << fmt("nix (Niets, like Nix; iets %1%) %2%", niets::ietsVersion(), nixVersion)
++                          << std::endl;
++                return;
++            }
+             printVersion("nix");
+         }
+     }
