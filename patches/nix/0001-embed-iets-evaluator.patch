@@ -1,0 +1,136 @@
+diff --git a/src/nix/main.cc b/src/nix/main.cc
+index c3ee28a..e221448 100644
+--- a/src/nix/main.cc
++++ b/src/nix/main.cc
+@@ -28,6 +28,13 @@
+ #include "crash-handler.hh"
+ #include "cli-config-private.hh"
+ 
++#if NIETS_HAS_IETS
++extern "C" {
++int niets_try_iets(int argc, char ** argv, int * exit_code);
++const char * niets_iets_version(void);
++}
++#endif
++
+ #include <sys/types.h>
+ #include <nlohmann/json.hpp>
+ 
+@@ -542,6 +549,13 @@ void mainWrapped(int argc, char ** argv)
+         return;
+ 
+     if (args.showVersion) {
++#if NIETS_HAS_IETS
++        if (verbosity <= lvlInfo) {
++            std::cout << fmt("%1% (Niets, like Nix; iets %2%) %3%", programName, niets_iets_version(), nixVersion)
++                      << std::endl;
++            return;
++        }
++#endif
+         printVersion(programName);
+         return;
+     }
+@@ -602,6 +616,17 @@ void mainWrapped(int argc, char ** argv)
+ 
+ int main(int argc, char ** argv)
+ {
++#if NIETS_HAS_IETS
++#  ifndef _WIN32
++    if (!(argc > 0 && argv[0] == nix::chrootHelperName))
++#  endif
++    {
++        int ietsExitCode = 0;
++        if (niets_try_iets(argc, argv, &ietsExitCode) == 0) {
++            return ietsExitCode;
++        }
++    }
++#endif
+     // The CLI has a more detailed version than the libraries; see nixVersion.
+     nix::nixVersion = NIX_CLI_VERSION;
+     return nix::handleExceptions(argv[0], [&]() { nix::mainWrapped(argc, argv); });
+diff --git a/src/nix/meson.build b/src/nix/meson.build
+index 8eb1a15..89f7cdc 100644
+--- a/src/nix/meson.build
++++ b/src/nix/meson.build
+@@ -47,6 +47,11 @@ if mimalloc.found()
+   deps_private += mimalloc
+ endif
+ 
++iets = dependency('iets-embed', required : get_option('iets'))
++if iets.found()
++  deps_private += iets
++endif
++
+ subdir('nix-meson-build-support/export-all-symbols')
+ subdir('nix-meson-build-support/windows-version')
+ 
+@@ -67,6 +72,7 @@ mandir = fs.is_absolute(mandir) ? mandir : prefix / mandir
+ configdata.set_quoted('NIX_MAN_DIR', mandir)
+ 
+ configdata.set_quoted('FALLBACK_BASH', get_option('bash-program'))
++configdata.set10('NIETS_HAS_IETS', iets.found())
+ 
+ config_priv_h = configure_file(
+   configuration : configdata,
+diff --git a/src/nix/meson.options b/src/nix/meson.options
+index a80ce75..e3dc1a9 100644
+--- a/src/nix/meson.options
++++ b/src/nix/meson.options
+@@ -28,3 +28,10 @@ option(
+   value : 'bash',
+   description : 'the bash used as the fallback interactive shell for nix develop / nix-shell when bashInteractive from nixpkgs is unavailable, and for nix shell when $SHELL is unset (a name resolved via PATH, or an absolute path)',
+ )
++
++option(
++  'iets',
++  type : 'feature',
++  value : 'auto',
++  description : 'Embed the iets Rust evaluator for accelerated Nix evaluation',
++)
+diff --git a/src/nix/version.cc b/src/nix/version.cc
+index c1b1c52..f3cd041 100644
+--- a/src/nix/version.cc
++++ b/src/nix/version.cc
+@@ -2,9 +2,17 @@
+ #include "nix/main/shared.hh"
+ #include "nix/store/globals.hh"
+ #include "nix/util/library-versions.hh"
++#include "cli-config-private.hh"
+ 
++#include <iostream>
+ #include <nlohmann/json.hpp>
+ 
++#if NIETS_HAS_IETS
++extern "C" {
++const char * niets_iets_version(void);
++}
++#endif
++
+ namespace nix {
+ 
+ struct CmdVersion : Command, MixJSON
+@@ -32,12 +40,23 @@ struct CmdVersion : Command, MixJSON
+             // NB: keep src/nix/version.md in sync
+             // - the json example
+             // - a sentence about scope of this list (towards the end)
++            auto libs = getLinkedLibraryVersions();
++#if NIETS_HAS_IETS
++            libs["iets"] = niets_iets_version();
++#endif
+             nlohmann::json j = {
+                 {"version", nixVersion},
+-                {"libraries", getLinkedLibraryVersions()},
++                {"libraries", std::move(libs)},
+             };
+             printJSON(j);
+         } else {
++#if NIETS_HAS_IETS
++            if (verbosity <= lvlInfo) {
++                std::cout << fmt("nix (Niets, like Nix; iets %1%) %2%", niets_iets_version(), nixVersion)
++                          << std::endl;
++                return;
++            }
++#endif
+             printVersion("nix");
+         }
+     }

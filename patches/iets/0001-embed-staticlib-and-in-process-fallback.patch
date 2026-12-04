@@ -1,0 +1,383 @@
+diff --git a/Cargo.toml b/Cargo.toml
+index d202b17..1d1af1a 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -3,6 +3,10 @@ name = "iets"
+ version = "0.3.0"
+ license = "LGPL-2.1-or-later"
+ edition = "2024"
++[lib]
++name = "iets"
++crate-type = ["rlib", "staticlib"]
++
+ [[bin]]
+ name = "iets"
+ path = "src/main.rs"
+@@ -82,7 +86,7 @@ protox = "0.10"
+ opt-level = 3
+ lto = "thin"
+ codegen-units = 16
+-panic = "abort"
++panic = "unwind"
+ debug = 1
+ [profile.bench]
+ inherits = "release"
+diff --git a/src/cli/classic/instantiate.rs b/src/cli/classic/instantiate.rs
+index c090100..c839c7d 100644
+--- a/src/cli/classic/instantiate.rs
++++ b/src/cli/classic/instantiate.rs
+@@ -111,14 +111,28 @@ pub fn main(argv: &[String]) -> i32 {
+     };
+     // `nix-instantiate` builds nothing: the drvs, their sources and the
+     // `--add-root` links belong to the local store whatever `builder` says.
+-    let (cfg, store, options) = match shell_settings(&i.c) {
+-        Ok(t) => t,
+-        Err(reason) => fallback(NAME, argv, &reason),
++    // Readonly `--eval` needs no daemon socket at all.
++    let (cfg, options) = if i.readonly {
++        let cfg = match super::eval_settings(&i.c) {
++            Ok(cfg) => cfg,
++            Err(reason) => fallback(NAME, argv, &reason),
++        };
++        let options = match crate::remote::worker::Options::try_from(&cfg) {
++            Ok(o) => o,
++            Err(e) => fallback(NAME, argv, &e.to_string()),
++        };
++        (cfg, options)
++    } else {
++        let (cfg, store, options) = match shell_settings(&i.c) {
++            Ok(t) => t,
++            Err(reason) => fallback(NAME, argv, &reason),
++        };
++        if (i.eval_only || store_given(&i.c)) && store != local() {
++            fallback(NAME, argv, "the selected store is not the local daemon");
++        }
++        (cfg, options)
+     };
+     let transport = local();
+-    if !i.readonly && (i.eval_only || store_given(&i.c)) && store != transport {
+-        fallback(NAME, argv, "the selected store is not the local daemon");
+-    }
+     let ec = eval_config(&i.c, &cfg);
+     let i = Arc::new(i);
+     let inst = Arc::clone(&i);
+diff --git a/src/cli/classic/mod.rs b/src/cli/classic/mod.rs
+index d06c809..6804baf 100644
+--- a/src/cli/classic/mod.rs
++++ b/src/cli/classic/mod.rs
+@@ -13,6 +13,7 @@ pub mod shell;
+ use crate::session::exit;
+ use crate::sys::process;
+ use std::process::Command;
++use std::sync::atomic::Ordering;
+ 
+ use crate::cli::{EvalArgs, EvalFlags, abs_path, eval_flag, full_includes, jobs};
+ use crate::config::{self, Config};
+@@ -50,6 +51,12 @@ pub fn dispatch(name: &str, argv: &[String]) -> i32 {
+ /// Execs the real `name` with the same arguments. `nix-fallback = never` makes
+ /// this an error instead, so a test can see which cases fall back.
+ pub fn fallback(name: &str, argv: &[String], reason: &str) -> ! {
++    if Session::current().embed_fallback.load(Ordering::Relaxed) {
++        if std::env::var_os("NIETS_TRACE_FALLBACK").is_some_and(|v| !v.is_empty() && v != "0") {
++            log::line(&format!("niets: falling back to Nix ({name}): {reason}"));
++        }
++        crate::session::fallback_unwind();
++    }
+     log::line(&format!("iets: falling back to {name}: {reason}"));
+     if Session::current().settings().nix_fallback == NixFallback::Never {
+         log::line(&format!("iets: nix-fallback is never, not running {name}"));
+@@ -133,7 +140,17 @@ pub fn common_flag(c: &mut Common, a: &mut Argv, s: &str) -> Result<bool, String
+ /// default a `grpc://` URL takes.
+ pub fn transport_of(store: &str, system: &str) -> Result<Transport, String> {
+     match store {
+-        "auto" | "" | "daemon" => Ok(Transport::Unix(default_socket())),
++        "auto" | "" => {
++            let sock = default_socket();
++            if Session::current().embed_fallback.load(Ordering::Relaxed) && !sock.exists() {
++                return Err(format!(
++                    "daemon socket '{}' not found; falling back to local store",
++                    sock.display()
++                ));
++            }
++            Ok(Transport::Unix(sock))
++        }
++        "daemon" => Ok(Transport::Unix(default_socket())),
+         s if s.starts_with("unix://") || s.starts_with("ssh-ng://") || s.starts_with("grpc://") => {
+             Transport::parse_checked(s, system)
+                 .map_err(|e| e.to_string())?
+@@ -145,6 +162,17 @@ pub fn transport_of(store: &str, system: &str) -> Result<Transport, String> {
+     }
+ }
+ 
++/// `Config::load` without requiring a daemon transport, for pure evaluation
++/// commands (`nix eval`, `nix derivation show`, `nix-instantiate --eval`).
++pub fn eval_settings(c: &Common) -> Result<Config, String> {
++    let cfg = Config::read(&c.flags.overrides).unwrap_or_else(|e| exit(e.report()));
++    if let Some(name) = cfg.left_to_nix() {
++        return Err(format!("the setting '{name}' is not implemented"));
++    }
++    cfg.announce();
++    Ok(cfg)
++}
++
+ /// `Config::load` plus the transport and `SetOptions` values it implies. The
+ /// build target is `--store` or `--option store` when the command line gave
+ /// one, else the `builder` setting, else nix.conf's `store` (docs/reference/settings.md).
+diff --git a/src/cli/classic/nix.rs b/src/cli/classic/nix.rs
+index d529444..78c7a37 100644
+--- a/src/cli/classic/nix.rs
++++ b/src/cli/classic/nix.rs
+@@ -10,8 +10,8 @@ use std::sync::{Arc, Mutex};
+ use std::thread;
+ 
+ use super::{
+-    Argv, Common, check_file, common_flag, develop, drvshow, eval_config, fallback, fmt, local,
+-    lookup_file_arg, settings, shell_settings, store_given,
++    Argv, Common, check_file, common_flag, develop, drvshow, eval_config, eval_settings, fallback,
++    fmt, local, lookup_file_arg, settings, shell_settings, store_given,
+ };
+ use crate::api::build::{self, Dispatch, Root};
+ use crate::api::{self, flake, installable};
+@@ -272,13 +272,26 @@ pub fn nix_settings(
+     Ok(s)
+ }
+ 
++/// `eval_settings` plus the `nix` command's `pure-eval` rules, without
++/// requiring a daemon socket.
++pub fn nix_eval_settings(c: &mut Common, file: bool) -> Result<config::Config, String> {
++    let cfg = eval_settings(c)?;
++    let set = c.flags.pure.is_some() || cfg.overridden("pure-eval");
++    let pure = c.flags.pure.unwrap_or(true);
++    if file && pure && set {
++        return Err("'--file' is not compatible with '--pure-eval'".into());
++    }
++    c.flags.pure = Some(pure && !file);
++    Ok(cfg)
++}
++
+ fn eval_main(argv: &[String], rest: &[String]) -> i32 {
+     let mut n = match parse_eval(rest) {
+         Ok(n) => n,
+         Err(reason) => fallback(NAME, argv, &reason),
+     };
+-    let (cfg, _, _) = match nix_settings(&mut n.c, n.file.is_some(), true) {
+-        Ok(t) => t,
++    let cfg = match nix_eval_settings(&mut n.c, n.file.is_some()) {
++        Ok(cfg) => cfg,
+         Err(reason) => fallback(NAME, argv, &reason),
+     };
+     let ec = eval_config(&n.c, &cfg);
+diff --git a/src/cli/run.rs b/src/cli/run.rs
+index 5b1a1e5..eca251f 100644
+--- a/src/cli/run.rs
++++ b/src/cli/run.rs
+@@ -33,10 +33,15 @@ fn on_big_stack(f: impl FnOnce() -> i32 + Send + 'static) -> i32 {
+         .join();
+     match joined {
+         Ok(code) => code,
+-        Err(p) => match p.downcast::<Exit>() {
+-            Ok(e) => exit(e.0),
+-            Err(_) => 1,
+-        },
++        Err(p) => {
++            if p.is::<session::Fallback>() {
++                panic::resume_unwind(p);
++            }
++            match p.downcast::<Exit>() {
++                Ok(e) => exit(e.0),
++                Err(_) => 1,
++            }
++        }
+     }
+ }
+ 
+diff --git a/src/ffi.rs b/src/ffi.rs
+new file mode 100644
+index 0000000..9703c9f
+--- /dev/null
++++ b/src/ffi.rs
+@@ -0,0 +1,142 @@
++//! C FFI entry point for embedding `iets` inside Nix (`niets`).
++//!
++//! Nix's `main()` calls [`niets_try_iets`] before initializing its C++ runtime.
++//! If `iets` handles the invocation, it returns `0` and writes the exit status
++//! to `*exit_code`. If `iets` does not support the command, flag, store, or an
++//! evaluation feature encountered at runtime, it unwinds cleanly, releases its
++//! `Session` heap, and returns `1` so Nix runs natively in the same process.
++
++use std::env;
++use std::ffi::{CStr, OsStr, c_char, c_int};
++use std::os::unix::ffi::OsStrExt;
++use std::panic::{self, AssertUnwindSafe};
++use std::sync::atomic::Ordering;
++
++use crate::cli::run::{classic_name, dispatch};
++use crate::session::{self, Session};
++use crate::{argv, ignored, sys};
++
++const VERSION_CSTR: &str = concat!(env!("CARGO_PKG_VERSION"), "\0");
++
++/// Returns the embedded `iets` version as a null-terminated UTF-8 C string.
++#[unsafe(no_mangle)]
++pub extern "C" fn niets_iets_version() -> *const c_char {
++    VERSION_CSTR.as_ptr().cast()
++}
++
++fn env_truthy(name: &str) -> bool {
++    env::var_os(name).is_some_and(|v| !v.is_empty() && v != "0" && v != "false")
++}
++
++/// Attempts to handle a Nix CLI invocation using the embedded `iets` evaluator.
++///
++/// # Safety
++/// `argv` must point to an array of at least `argc` valid null-terminated C
++/// strings, and `exit_code` (when non-null) must be valid for writes.
++///
++/// # Return value
++/// - `0`: `iets` handled the command; `*exit_code` contains the process exit code.
++/// - `1`: `iets` deferred to official Nix; the caller should run Nix normally.
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn niets_try_iets(
++    argc: c_int,
++    argv_ptr: *const *const c_char,
++    exit_code: *mut c_int,
++) -> c_int {
++    if env_truthy("NIETS_DISABLE") || env::var_os("NIX_GET_COMPLETIONS").is_some() {
++        return 1;
++    }
++    if let Some(store_dir) = env::var_os("NIX_STORE_DIR")
++        && store_dir != "/nix/store"
++    {
++        return 1;
++    }
++    if argc <= 0 || argv_ptr.is_null() {
++        return 1;
++    }
++
++    // SAFETY: caller guarantees `argv_ptr` has `argc` valid C string pointers.
++    let raw_args = unsafe { std::slice::from_raw_parts(argv_ptr, argc as usize) };
++    if raw_args[0].is_null() {
++        return 1;
++    }
++    // SAFETY: `raw_args[0]` is a non-null C string from `main(argc, argv)`.
++    let argv0_bytes = unsafe { CStr::from_ptr(raw_args[0]) }.to_bytes();
++    let argv0 = OsStr::from_bytes(argv0_bytes);
++
++    let mut args = Vec::with_capacity(raw_args.len().saturating_sub(1));
++    for &p in &raw_args[1..] {
++        if p.is_null() {
++            return 1;
++        }
++        // SAFETY: each element of `argv` is a valid C string.
++        let bytes = unsafe { CStr::from_ptr(p) }.to_bytes();
++        args.push(argv::encode(OsStr::from_bytes(bytes).to_os_string()));
++    }
++
++    let classic = match classic_name(argv0) {
++        Some(name) if name == "nix" => {
++            match args.first().map(String::as_str) {
++                None
++                | Some(
++                    "__build-remote"
++                    | "__dump-cli"
++                    | "__dump-language"
++                    | "__dump-xp-features"
++                    | "--help"
++                    | "-h"
++                    | "help"
++                    | "--version"
++                    | "version",
++                ) => return 1,
++                _ => {}
++            }
++            Some(name)
++        }
++        Some(name) if matches!(name.as_str(), "nix-instantiate" | "nix-build" | "nix-shell") => {
++            if args.iter().any(|a| a == "--help" || a == "--version") {
++                return 1;
++            }
++            Some(name)
++        }
++        _ => return 1,
++    };
++
++    let trace_fallback = env_truthy("NIETS_TRACE_FALLBACK");
++    sys::tty::restore_sigpipe();
++
++    let result = {
++        let session = Session::new();
++        session.log.write_to_stderr();
++        session.catch_exit.store(true, Ordering::Relaxed);
++        session.embed_fallback.store(true, Ordering::Relaxed);
++        let _entered = session.enter();
++        if classic.is_some() && !trace_fallback {
++            ignored::hush();
++        }
++        panic::catch_unwind(AssertUnwindSafe(|| dispatch(&session, args, classic)))
++    };
++
++    match result {
++        Ok(code) => {
++            if !exit_code.is_null() {
++                // SAFETY: caller guarantees `exit_code` is writable when non-null.
++                unsafe { *exit_code = code };
++            }
++            0
++        }
++        Err(p) => {
++            if p.is::<session::Fallback>() {
++                return 1;
++            }
++            if let Ok(e) = p.downcast::<session::Exit>() {
++                if !exit_code.is_null() {
++                    // SAFETY: caller guarantees `exit_code` is writable when non-null.
++                    unsafe { *exit_code = e.0 };
++                }
++                return 0;
++            }
++            1
++        }
++    }
++}
+diff --git a/src/lib.rs b/src/lib.rs
+index 20e2f92..ff07e1b 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -23,6 +23,8 @@ pub mod error;
+ pub mod eval;
+ pub mod events;
+ pub mod fetch;
++#[cfg(not(target_os = "wasi"))]
++pub mod ffi;
+ pub(crate) mod flake;
+ pub mod ignored;
+ pub mod jobs;
+diff --git a/src/session.rs b/src/session.rs
+index df55094..d7397a1 100644
+--- a/src/session.rs
++++ b/src/session.rs
+@@ -37,6 +37,7 @@ pub struct Session {
+     pub env: Env,
+     pub command: Mutex<Option<&'static str>>,
+     pub catch_exit: AtomicBool,
++    pub embed_fallback: AtomicBool,
+     pub out: Stdout,
+     /// This run's sampled flame graph (`crate::profile`).
+     pub profile: Profile,
+@@ -153,6 +154,16 @@ impl Session {
+ 
+ pub struct Exit(pub i32);
+ 
++/// Sentinel unwind payload used when embedded in Nix (`niets`) to hand control
++/// back to Nix's native C++ implementation in-process without exec'ing.
++pub struct Fallback;
++
++/// Unwinds back to the embedding host (`niets_try_iets`) so Nix can handle the
++/// invocation natively.
++pub fn fallback_unwind() -> ! {
++    panic::resume_unwind(Box::new(Fallback));
++}
++
+ /// Ends the process, or unwinds to `cli::run` when the host asked to catch it.
+ pub fn exit(code: i32) -> ! {
+     if Session::current().catch_exit.load(Ordering::Relaxed) {
