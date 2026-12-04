@@ -35,6 +35,7 @@
         ./patches/iets/0001-build-as-staticlib.patch
         ./patches/iets/0002-in-process-fallback.patch
         ./patches/iets/0003-c-ffi-and-direct-value-sink.patch
+        ./patches/iets/0004-compat-trace-blackhole.patch
       ];
 
       nixPatches = [

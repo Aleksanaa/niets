@@ -1,0 +1,75 @@
+--- a/src/print.rs
++++ b/src/print.rs
+@@ -295,14 +295,29 @@
+ /// Short rendering for error messages: like the modern printer with limits.
+ pub fn show_value_short(ev: &Evaluator, w: Word) -> String {
+     let mut out = String::new();
+-    show_short(ev, w, &mut out, 0);
++    let mut seen = FxHashSet::default();
++    show_short(ev, w, &mut out, 0, &mut seen);
+     out
+ }
+ 
+-fn show_short(ev: &Evaluator, w: Word, out: &mut String, depth: usize) {
+-    if w.is_thunk() {
+-        out.push_str("«thunk»");
+-        return;
++fn show_short(
++    ev: &Evaluator,
++    mut w: Word,
++    out: &mut String,
++    depth: usize,
++    seen: &mut FxHashSet<usize>,
++) {
++    while w.is_thunk() {
++        let st = w.thunk_state_cell().get();
++        if st.is_blackhole() && thunk::claimer(st) == ev.par.id {
++            out.push_str("«potential infinite recursion»");
++            return;
++        } else if w.thunk_unforced(st) || w.thunk_speculated(st) {
++            out.push_str("«thunk»");
++            return;
++        } else {
++            w = st;
++        }
+     }
+     match w.view() {
+         Value::Int(i) => out.push_str(itoa::Buffer::new().format(i)),
+@@ -316,6 +331,10 @@
+         }
+         Value::Path(p) => out.push_str(&String::from_utf8_lossy(p.path)),
+         Value::Attrs(a) => {
++            if !seen.insert(a as *const AttrsObj as usize) {
++                out.push_str("«repeated»");
++                return;
++            }
+             if depth >= 1 {
+                 out.push_str("{ ... }");
+                 return;
+@@ -329,12 +348,16 @@
+                 out.push(' ');
+                 out.push_str(ev.interner.name_str(attr.sym));
+                 out.push_str(" = ");
+-                show_short(ev, attr.cell.get(), out, depth + 1);
++                show_short(ev, attr.cell.get(), out, depth + 1, seen);
+                 out.push(';');
+             }
+             out.push_str(" }");
+         }
+         Value::List(l) => {
++            if !seen.insert(l as *const _ as usize) {
++                out.push_str("«repeated»");
++                return;
++            }
+             if depth >= 1 {
+                 out.push_str("[ ... ]");
+                 return;
+@@ -346,7 +369,7 @@
+                     break;
+                 }
+                 out.push(' ');
+-                show_short(ev, c.get(), out, depth + 1);
++                show_short(ev, c.get(), out, depth + 1, seen);
+             }
+             out.push_str(" ]");
+         }
