@@ -1,24 +1,25 @@
 diff --git a/src/ffi.rs b/src/ffi.rs
 new file mode 100644
-index 0000000..1f979cc
+index 0000000..7bcf1cd
 --- /dev/null
 +++ b/src/ffi.rs
-@@ -0,0 +1,438 @@
+@@ -0,0 +1,384 @@
 +//! C FFI entry points for embedding `iets` inside `libnixexpr` (`niets`).
 +//!
-+//! - [`niets_try_iets`]: fast-path CLI dispatch for `nix`, `nix-instantiate`,
-+//!   `nix-build`, and `nix-shell`. Dispatches directly to `cli::classic::*` so
-+//!   unused native `iets` CLI/docs/completion/plumbing code is stripped at link
-+//!   time. Unwinds cleanly back to official Nix in-process on fallback.
++//! Official Nix's CLI is completely untouched; `iets` is only invoked behind
++//! `libnixexpr` for pure evaluation:
 +//! - [`niets_eval_file`] / [`niets_eval_expr`]: evaluates directly into a
 +//!   caller-provided [`NietsValueSink`] callback table with zero intermediate
 +//!   serialization or extra copies.
++//! - [`niets_instantiate_build`]: evaluates `nix build` flake installables in
++//!   parallel (with `iets`'s tracing cache) and uploads `.drv`s to the local
++//!   daemon without building or printing anything; any error or unsupported
++//!   feature silently returns `1` so official Nix evaluates and formats errors.
 +
 +use std::env;
 +use std::ffi::{CStr, OsStr, c_char, c_int, c_void};
 +use std::os::unix::ffi::OsStrExt;
 +use std::panic::{self, AssertUnwindSafe};
-+use std::path::Path;
 +use std::sync::atomic::Ordering;
 +use std::thread::Builder;
 +
@@ -27,9 +28,8 @@ index 0000000..1f979cc
 +use crate::eval::{EvalConfig, Evaluator};
 +use crate::runtime::Word;
 +use crate::runtime::value::Value as View;
-+use crate::session::{self, Exit, Session};
-+use crate::settings::{self, NixFallback};
-+use crate::{argv, ignored, lint, log, sys};
++use crate::session::{self, Session};
++use crate::{argv, ignored, lint, log};
 +
 +const VERSION_CSTR: &str = concat!(env!("CARGO_PKG_VERSION"), "\0");
 +
@@ -41,163 +41,6 @@ index 0000000..1f979cc
 +
 +fn env_truthy(name: &str) -> bool {
 +    env::var_os(name).is_some_and(|v| !v.is_empty() && v != "0" && v != "false")
-+}
-+
-+/// Attempts to handle a Nix CLI invocation using the embedded `iets` evaluator.
-+///
-+/// # Safety
-+/// `argv_ptr` must point to an array of at least `argc` valid NUL-terminated C
-+/// strings, and `exit_code` (when non-null) must be valid for writes.
-+///
-+/// # Return value
-+/// - `0`: `iets` handled the command; `*exit_code` contains the process exit code.
-+/// - `1`: `iets` deferred to official Nix; the caller should run Nix normally.
-+#[unsafe(no_mangle)]
-+pub unsafe extern "C" fn niets_try_iets(
-+    argc: c_int,
-+    argv_ptr: *const *const c_char,
-+    exit_code: *mut c_int,
-+) -> c_int {
-+    if env_truthy("NIETS_DISABLE") || env::var_os("NIX_GET_COMPLETIONS").is_some() {
-+        return 1;
-+    }
-+    if let Some(store_dir) = env::var_os("NIX_STORE_DIR")
-+        && store_dir != "/nix/store"
-+    {
-+        return 1;
-+    }
-+    if argc <= 0 || argv_ptr.is_null() {
-+        return 1;
-+    }
-+
-+    // SAFETY: caller guarantees `argv_ptr` has `argc` valid C string pointers.
-+    let raw_args = unsafe { std::slice::from_raw_parts(argv_ptr, argc as usize) };
-+    if raw_args[0].is_null() {
-+        return 1;
-+    }
-+    // SAFETY: `raw_args[0]` is a non-null C string from `main(argc, argv)`.
-+    let argv0_bytes = unsafe { CStr::from_ptr(raw_args[0]) }.to_bytes();
-+    let argv0 = OsStr::from_bytes(argv0_bytes);
-+
-+    let mut args = Vec::with_capacity(raw_args.len().saturating_sub(1));
-+    for &p in &raw_args[1..] {
-+        if p.is_null() {
-+            return 1;
-+        }
-+        // SAFETY: each element of `argv` is a valid C string.
-+        let bytes = unsafe { CStr::from_ptr(p) }.to_bytes();
-+        args.push(argv::encode(OsStr::from_bytes(bytes).to_os_string()));
-+    }
-+
-+    let name = match Path::new(argv0).file_name().and_then(OsStr::to_str) {
-+        Some("nix") => match args.first().map(String::as_str) {
-+            None
-+            | Some(
-+                "__build-remote"
-+                | "__dump-cli"
-+                | "__dump-language"
-+                | "__dump-xp-features"
-+                | "--help"
-+                | "-h"
-+                | "help"
-+                | "--version"
-+                | "version",
-+            ) => return 1,
-+            _ => "nix",
-+        },
-+        Some(n @ ("nix-instantiate" | "nix-build" | "nix-shell")) => {
-+            if args.iter().any(|a| a == "--help" || a == "--version") {
-+                return 1;
-+            }
-+            n
-+        }
-+        _ => return 1,
-+    };
-+
-+    let trace_fallback = env_truthy("NIETS_TRACE_FALLBACK");
-+    sys::tty::restore_sigpipe();
-+
-+    let result = {
-+        let session = Session::new();
-+        session.log.write_to_stderr();
-+        session.catch_exit.store(true, Ordering::Relaxed);
-+        session.embed_fallback.store(true, Ordering::Relaxed);
-+        let _entered = session.enter();
-+        if !trace_fallback {
-+            ignored::hush();
-+        }
-+        panic::catch_unwind(AssertUnwindSafe(move || {
-+            let (args, options) = match settings::take_options(&args) {
-+                Ok(a) => a,
-+                Err(_) => session::fallback_unwind(),
-+            };
-+            if let Some(i) = args.iter().position(|a| a == "--log-format") {
-+                let _ = log::set_format(args.get(i + 1).map_or("", String::as_str));
-+            }
-+            log::show_progress();
-+            if settings::fallback_forced().unwrap_or(false) {
-+                session::fallback_unwind();
-+            }
-+            if session.load_settings(&options).is_err() {
-+                session::fallback_unwind();
-+            }
-+            if session.settings().nix_fallback == NixFallback::Always {
-+                session::fallback_unwind();
-+            }
-+            session
-+                .log
-+                .progress
-+                .set_hidden(!session.settings().progress);
-+            log::set_classic();
-+
-+            let joined = Builder::new()
-+                .stack_size(MAIN_STACK)
-+                .spawn(session::bind(move || match name {
-+                    "nix-instantiate" => classic::instantiate::main(&args),
-+                    "nix-build" => classic::build::main(&args),
-+                    "nix-shell" => classic::shell::main(&args),
-+                    _ => classic::nix::main(&args),
-+                }))
-+                .expect("spawn evaluator thread")
-+                .join();
-+
-+            match joined {
-+                Ok(code) => code,
-+                Err(p) => {
-+                    if p.is::<session::Fallback>() {
-+                        panic::resume_unwind(p);
-+                    }
-+                    match p.downcast::<Exit>() {
-+                        Ok(e) => session::exit(e.0),
-+                        Err(_) => 1,
-+                    }
-+                }
-+            }
-+        }))
-+    };
-+
-+    match result {
-+        Ok(code) => {
-+            if !exit_code.is_null() {
-+                // SAFETY: caller guarantees `exit_code` is writable when non-null.
-+                unsafe { *exit_code = code };
-+            }
-+            0
-+        }
-+        Err(p) => {
-+            if p.is::<session::Fallback>() {
-+                return 1;
-+            }
-+            if let Ok(e) = p.downcast::<Exit>() {
-+                if !exit_code.is_null() {
-+                    // SAFETY: caller guarantees `exit_code` is writable when non-null.
-+                    unsafe { *exit_code = e.0 };
-+                }
-+                return 0;
-+            }
-+            1
-+        }
-+    }
 +}
 +
 +/// Callback vtable for materializing an `iets` value directly into `libnixexpr`
@@ -222,7 +65,8 @@ index 0000000..1f979cc
 +        len: usize,
 +    ) -> c_int,
 +    pub list_begin: unsafe extern "C" fn(ctx: *mut c_void, len: usize) -> *mut c_void,
-+    pub list_elem: unsafe extern "C" fn(ctx: *mut c_void, list: *mut c_void, idx: usize) -> *mut c_void,
++    pub list_elem:
++        unsafe extern "C" fn(ctx: *mut c_void, list: *mut c_void, idx: usize) -> *mut c_void,
 +    pub list_finish: unsafe extern "C" fn(ctx: *mut c_void, dst: *mut c_void, list: *mut c_void),
 +    pub list_abort: unsafe extern "C" fn(ctx: *mut c_void, list: *mut c_void),
 +    pub attrs_begin: unsafe extern "C" fn(ctx: *mut c_void, len: usize) -> *mut c_void,
@@ -353,7 +197,6 @@ index 0000000..1f979cc
 +    let ok = panic::catch_unwind(AssertUnwindSafe(move || {
 +        let session = Session::new();
 +        session.catch_exit.store(true, Ordering::Relaxed);
-+        session.embed_fallback.store(true, Ordering::Relaxed);
 +        let _entered = session.enter();
 +        ignored::hush();
 +
@@ -441,6 +284,109 @@ index 0000000..1f979cc
 +    };
 +    // SAFETY: `sink` checked non-null above.
 +    unsafe { eval_input_into_sink(Input::Expr(expr_str.to_owned()), pure != 0, sys_str, &*sink, dst) }
++}
++
++/// Evaluates a locked local flake installable (`DIR#attr`) directly into `dst`
++/// through `sink` with zero intermediate serialization. Returns `0` on success
++/// or `1` to fall back.
++///
++/// # Safety
++/// `installable`, `sink`, and `dst` must be non-null and valid; `system` may be null.
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn niets_eval_flake(
++    installable: *const c_char,
++    pure: c_int,
++    system: *const c_char,
++    sink: *const NietsValueSink,
++    dst: *mut c_void,
++) -> c_int {
++    if installable.is_null() || sink.is_null() || dst.is_null() {
++        return 1;
++    }
++    // SAFETY: caller guarantees valid C strings and sink pointer.
++    let Ok(inst_str) = (unsafe { CStr::from_ptr(installable) }).to_str() else {
++        return 1;
++    };
++    let sys_str = if system.is_null() {
++        None
++    } else {
++        // SAFETY: caller guarantees valid C string when non-null.
++        unsafe { CStr::from_ptr(system) }.to_str().ok()
++    };
++    // SAFETY: `sink` checked non-null above.
++    unsafe { eval_input_into_sink(Input::Flake(inst_str.to_owned()), pure != 0, sys_str, &*sink, dst) }
++}
++
++/// Evaluates `nix build` installables silently using `iets` (parallel evaluator
++/// + tracing cache) and registers their `.drv` closure on the local daemon
++/// without building or printing anything to stderr. Any error or unsupported
++/// feature silently returns `1` so official Nix handles and formats it.
++///
++/// # Safety
++/// `argv_ptr` must have `argc` valid NUL-terminated C strings; `on_drv` must be
++/// a valid callback pointer.
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn niets_instantiate_build(
++    argc: c_int,
++    argv_ptr: *const *const c_char,
++    on_drv: unsafe extern "C" fn(ctx: *mut c_void, ptr: *const u8, len: usize),
++    ctx: *mut c_void,
++) -> c_int {
++    if env_truthy("NIETS_DISABLE") || argc <= 0 || argv_ptr.is_null() {
++        return 1;
++    }
++    if let Some(store_dir) = env::var_os("NIX_STORE_DIR")
++        && store_dir != "/nix/store"
++    {
++        return 1;
++    }
++
++    // SAFETY: caller guarantees `argv_ptr` has `argc` valid C strings.
++    let raw_args = unsafe { std::slice::from_raw_parts(argv_ptr, argc as usize) };
++    let mut args = Vec::with_capacity(raw_args.len());
++    for &p in raw_args {
++        if p.is_null() {
++            return 1;
++        }
++        // SAFETY: each element is a valid C string.
++        let bytes = unsafe { CStr::from_ptr(p) }.to_bytes();
++        args.push(argv::encode(OsStr::from_bytes(bytes).to_os_string()));
++    }
++
++    let resolved = panic::catch_unwind(AssertUnwindSafe(move || {
++        // Leave `session.log` silent so any evaluation error produces zero
++        // iets output and falls through cleanly to official Nix's error printer.
++        let session = Session::new();
++        session.catch_exit.store(true, Ordering::Relaxed);
++        let _entered = session.enter();
++        ignored::hush();
++        if session.load_settings(&[]).is_err() {
++            return None;
++        }
++        session.log.progress.set_hidden(true);
++        log::set_classic();
++
++        let joined = Builder::new()
++            .stack_size(MAIN_STACK)
++            .spawn(session::bind(move || classic::nix::instantiate_for_build(&args)))
++            .ok()?
++            .join();
++        joined.ok().flatten()
++    }))
++    .ok()
++    .flatten();
++
++    let Some(drvs) = resolved else {
++        return 1;
++    };
++    if drvs.is_empty() {
++        return 1;
++    }
++    for d in &drvs {
++        // SAFETY: `d` is alive for the duration of this callback.
++        unsafe { on_drv(ctx, d.as_ptr(), d.len()) };
++    }
++    0
 +}
 diff --git a/src/lib.rs b/src/lib.rs
 index 20e2f92..ff07e1b 100644

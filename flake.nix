@@ -33,14 +33,14 @@
 
       ietsPatches = [
         ./patches/iets/0001-build-as-staticlib.patch
-        ./patches/iets/0002-in-process-fallback.patch
+        ./patches/iets/0002-instantiate-for-build.patch
         ./patches/iets/0003-c-ffi-and-direct-value-sink.patch
-        ./patches/iets/0004-compat-trace-blackhole.patch
       ];
 
       nixPatches = [
         ./patches/nix/0001-libexpr-embed-iets.patch
-        ./patches/nix/0002-cli-dispatch-to-iets.patch
+        ./patches/nix/0002-libcmd-installable-flake-iets.patch
+        ./patches/nix/0003-cli-version-branding.patch
       ];
 
       mkNiets =

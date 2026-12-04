@@ -1,0 +1,64 @@
+diff --git a/src/cli/classic/nix.rs b/src/cli/classic/nix.rs
+index d529444..f47a6ab 100644
+--- a/src/cli/classic/nix.rs
++++ b/src/cli/classic/nix.rs
+@@ -344,6 +344,59 @@ fn eval_run(ev: &mut Evaluator, n: &Nix) -> error::Result<Vec<u8>> {
+     Ok(out)
+ }
+ 
++/// Evaluates `nix build` installables with `iets` (parallel evaluator + tracing
++/// cache), uploads the `.drv` closure to the local daemon without building, and
++/// returns `/nix/store/<hash>-<name>.drv^<outputs>` strings so official Nix's
++/// `CmdBuild` handles building, progress bars, out-links, and output formatting.
++pub fn instantiate_for_build(rest: &[String]) -> Option<Vec<String>> {
++    if !crate::remote::worker::default_socket().exists() {
++        return None;
++    }
++    let mut n = parse_build(rest).ok()?;
++    let (cfg, transport, options) = nix_settings(&mut n.c, n.file.is_some(), false).ok()?;
++    let ec = eval_config(&n.c, &cfg);
++    let run = n.run(ec, "nix build", false, false);
++
++    let (targets, plan) = if let Some((roots, plan)) = run.hit_plan() {
++        (remembered(roots), plan)
++    } else {
++        let n = Arc::new(n);
++        let m = Arc::clone(&n);
++        match cli::run_reported(run, move |ev, cache| {
++            let r = build_run(ev, &m)?;
++            if let Some(c) = cache {
++                c.write_build(ev, &remember(&r.0));
++            }
++            Ok(r)
++        }) {
++            Outcome::Ok((targets, plan)) => (targets, *plan),
++            Outcome::Failed(_) | Outcome::Unsupported(_) => return None,
++        }
++    };
++
++    let roots = flat_roots(&targets);
++    let style = Style {
++        quiet: true,
++        ..Style::detect()
++    };
++    Dispatch::open(&transport, &options, plan, Provenance::off(), style)
++        .and_then(|mut d| d.upload_only(&Root::paths(&roots)))
++        .ok()?;
++
++    Some(
++        targets
++            .into_iter()
++            .map(|t| {
++                if t.outputs.is_empty() {
++                    t.drv.to_string()
++                } else {
++                    format!("{}^{}", t.drv, t.outputs.join(","))
++                }
++            })
++            .collect(),
++    )
++}
++
+ fn build_main(argv: &[String], rest: &[String]) -> i32 {
+     let mut n = match parse_build(rest) {
+         Ok(n) => n,

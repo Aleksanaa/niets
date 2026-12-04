@@ -1,5 +1,5 @@
 diff --git a/src/nix/main.cc b/src/nix/main.cc
-index c3ee28a..4295f5b 100644
+index c3ee28a..b960746 100644
 --- a/src/nix/main.cc
 +++ b/src/nix/main.cc
 @@ -27,6 +27,7 @@
@@ -22,24 +22,6 @@ index c3ee28a..4295f5b 100644
          printVersion(programName);
          return;
      }
-@@ -602,6 +608,17 @@ void mainWrapped(int argc, char ** argv)
- 
- int main(int argc, char ** argv)
- {
-+    if (nix::niets::hasIets()) {
-+#ifndef _WIN32
-+        if (!(argc > 0 && argv[0] == nix::chrootHelperName))
-+#endif
-+        {
-+            int ietsExitCode = 0;
-+            if (nix::niets::tryIetsCli(argc, argv, &ietsExitCode) == 0) {
-+                return ietsExitCode;
-+            }
-+        }
-+    }
-     // The CLI has a more detailed version than the libraries; see nixVersion.
-     nix::nixVersion = NIX_CLI_VERSION;
-     return nix::handleExceptions(argv[0], [&]() { nix::mainWrapped(argc, argv); });
 diff --git a/src/nix/version.cc b/src/nix/version.cc
 index c1b1c52..4af49d7 100644
 --- a/src/nix/version.cc

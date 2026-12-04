@@ -44,16 +44,18 @@ index 7334b42..b79ce7d 100644
    'primops.hh',
 diff --git a/src/libexpr/include/nix/expr/niets-iets.hh b/src/libexpr/include/nix/expr/niets-iets.hh
 new file mode 100644
-index 0000000..52a4922
+index 0000000..adf6d19
 --- /dev/null
 +++ b/src/libexpr/include/nix/expr/niets-iets.hh
-@@ -0,0 +1,42 @@
+@@ -0,0 +1,52 @@
 +#pragma once
 +///@file
 +
 +#include "nix/expr/config.hh"
 +
++#include <string>
 +#include <string_view>
++#include <vector>
 +
 +namespace nix {
 +
@@ -65,13 +67,6 @@ index 0000000..52a4922
 +
 +bool hasIets();
 +const char * ietsVersion();
-+
-+/**
-+ * Attempt to handle a Nix CLI invocation using the embedded iets Rust
-+ * evaluator. Returns 0 if handled (with `*exitCode` set), or 1 to fall back
-+ * to official Nix in-process.
-+ */
-+int tryIetsCli(int argc, char ** argv, int * exitCode);
 +
 +/**
 + * Evaluate a Nix file using the embedded iets evaluator and construct `v`
@@ -86,6 +81,21 @@ index 0000000..52a4922
 + * Returns true on success, false to fall back to libnixexpr's C++ evaluator.
 + */
 +bool tryEvalExpr(EvalState & state, std::string_view expr, Value & v);
++
++/**
++ * Evaluate a locked local flake installable (`DIR#attr`) using the embedded
++ * iets evaluator and construct `v` directly in `state.mem` with no intermediate
++ * serialization. Returns true on success, false to fall back to libnixexpr.
++ */
++bool tryEvalFlake(EvalState & state, std::string_view installable, Value & v);
++
++/**
++ * Evaluate `nix build` installables via the embedded iets parallel evaluator
++ * (with tracing cache) and register their `.drv` closure on the local daemon
++ * without building. Populates `outDrvs` with `/nix/store/...drv^outputs`
++ * strings so official Nix's `CmdBuild` handles building and UI.
++ */
++bool tryInstantiateBuild(const std::vector<std::string> & args, std::vector<std::string> & outDrvs);
 +
 +} // namespace niets
 +
@@ -132,10 +142,10 @@ index 847bb21..54afb19 100644
 +)
 diff --git a/src/libexpr/niets-iets.cc b/src/libexpr/niets-iets.cc
 new file mode 100644
-index 0000000..886d8e9
+index 0000000..a47839f
 --- /dev/null
 +++ b/src/libexpr/niets-iets.cc
-@@ -0,0 +1,243 @@
+@@ -0,0 +1,283 @@
 +#include "nix/expr/niets-iets.hh"
 +
 +#include "nix/expr/attr-set.hh"
@@ -172,7 +182,6 @@ index 0000000..886d8e9
 +};
 +
 +const char * niets_iets_version(void);
-+int niets_try_iets(int argc, char ** argv, int * exit_code);
 +int niets_eval_file(
 +    const char * path,
 +    int pure,
@@ -185,6 +194,17 @@ index 0000000..886d8e9
 +    const char * system,
 +    const NietsValueSink * sink,
 +    void * dst);
++int niets_eval_flake(
++    const char * installable,
++    int pure,
++    const char * system,
++    const NietsValueSink * sink,
++    void * dst);
++int niets_instantiate_build(
++    int argc,
++    const char * const * argv,
++    void (*on_drv)(void * ctx, const uint8_t * ptr, size_t len),
++    void * ctx);
 +}
 +
 +namespace {
@@ -329,18 +349,6 @@ index 0000000..886d8e9
 +#endif
 +}
 +
-+int tryIetsCli(int argc, char ** argv, int * exitCode)
-+{
-+#if NIETS_HAS_IETS
-+    return niets_try_iets(argc, argv, exitCode);
-+#else
-+    (void) argc;
-+    (void) argv;
-+    (void) exitCode;
-+    return 1;
-+#endif
-+}
-+
 +bool tryEvalFile(EvalState & state, const SourcePath & path, Value & v)
 +{
 +#if NIETS_HAS_IETS
@@ -374,6 +382,48 @@ index 0000000..886d8e9
 +    (void) state;
 +    (void) expr;
 +    (void) v;
++    return false;
++#endif
++}
++
++bool tryEvalFlake(EvalState & state, std::string_view installable, Value & v)
++{
++#if NIETS_HAS_IETS
++    if (state.settings.restrictEval)
++        return false;
++    std::string instStr(installable);
++    auto sys = settings.thisSystem.get();
++    auto sink = makeSink(state);
++    return niets_eval_flake(instStr.c_str(), state.settings.pureEval ? 1 : 0, sys.c_str(), &sink, &v) == 0;
++#else
++    (void) state;
++    (void) installable;
++    (void) v;
++    return false;
++#endif
++}
++
++bool tryInstantiateBuild(const std::vector<std::string> & args, std::vector<std::string> & outDrvs)
++{
++#if NIETS_HAS_IETS
++    if (args.empty())
++        return false;
++    std::vector<const char *> cargs;
++    cargs.reserve(args.size());
++    for (const auto & a : args)
++        cargs.push_back(a.c_str());
++
++    auto onDrv = [](void * ctx, const uint8_t * ptr, size_t len) {
++        auto & out = *static_cast<std::vector<std::string> *>(ctx);
++        out.emplace_back(reinterpret_cast<const char *>(ptr), len);
++    };
++
++    outDrvs.clear();
++    return niets_instantiate_build(static_cast<int>(cargs.size()), cargs.data(), onDrv, &outDrvs) == 0
++        && !outDrvs.empty();
++#else
++    (void) args;
++    (void) outDrvs;
 +    return false;
 +#endif
 +}

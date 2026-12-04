@@ -1,0 +1,94 @@
+diff --git a/src/libcmd/installable-flake.cc b/src/libcmd/installable-flake.cc
+index ac8e3b4..fbfb160 100644
+--- a/src/libcmd/installable-flake.cc
++++ b/src/libcmd/installable-flake.cc
+@@ -9,6 +9,10 @@
+ #include "nix/expr/eval-error.hh"
+ #include "nix/flake/flake.hh"
+ #include "nix/expr/eval-cache.hh"
++#include "nix/expr/eval-settings.hh"
++#include "nix/expr/niets-iets.hh"
++#include "nix/store/globals.hh"
++#include "nix/store/store-api.hh"
+ 
+ #include <nlohmann/json.hpp>
+ 
+@@ -69,6 +73,63 @@ DerivedPathsWithInfo InstallableFlake::toDerivedPaths()
+ {
+     Activity act(*logger, lvlTalkative, actUnknown, fmt("evaluating derivation '%s'", what()));
+ 
++    if (niets::hasIets() && !state->settings.restrictEval && !lockFlags.updateLockFile && !lockFlags.writeLockFile
++        && lockFlags.inputOverrides.empty() && !lockFlags.referenceLockFilePath
++        && (prefixes.empty() || prefixes.front().starts_with("packages.")) && !attrPaths.empty()) {
++        auto storeUri = settings.storeUri.get().render();
++        bool localDaemon = state->store->config.storeDir == "/nix/store"
++            && (storeUri.empty() || storeUri == "auto" || storeUri == "daemon" || storeUri.starts_with("unix://"));
++        if (localDaemon) {
++            std::vector<std::string> ietsArgs;
++            ietsArgs.push_back(state->settings.pureEval ? "--pure-eval" : "--impure");
++            auto spec = flakeRef.to_string() + "#" + *attrPaths.begin();
++            ietsArgs.push_back(spec);
++
++            std::vector<std::string> resolvedDrvs;
++            if (niets::tryInstantiateBuild(ietsArgs, resolvedDrvs) && resolvedDrvs.size() == 1) {
++                auto & s = resolvedDrvs[0];
++                auto caret = s.find('^');
++                auto drvStr = caret == std::string::npos ? s : s.substr(0, caret);
++                auto drvPath = state->store->parseStorePath(drvStr);
++
++                OutputsSpec outputs = std::visit(
++                    overloaded{
++                        [&](const ExtendedOutputsSpec::Default &) -> OutputsSpec {
++                            StringSet outs;
++                            if (caret != std::string::npos) {
++                                for (auto & o : tokenizeString<Strings>(s.substr(caret + 1), ","))
++                                    if (!o.empty())
++                                        outs.insert(std::move(o));
++                            }
++                            if (outs.empty())
++                                outs.insert("out");
++                            return OutputsSpec::Names{std::move(outs)};
++                        },
++                        [&](const ExtendedOutputsSpec::Explicit & e) -> OutputsSpec { return e; },
++                    },
++                    extendedOutputsSpec.raw);
++
++                return {{
++                    .path =
++                        DerivedPath::Built{
++                            .drvPath = makeConstantStorePathRef(std::move(drvPath)),
++                            .outputs = std::move(outputs),
++                        },
++                    .info = make_ref<ExtraPathInfoFlake>(
++                        ExtraPathInfoValue::Value{
++                            .priority = std::nullopt,
++                            .attrPath = *attrPaths.begin(),
++                            .extendedOutputsSpec = extendedOutputsSpec,
++                        },
++                        ExtraPathInfoFlake::Flake{
++                            .originalRef = flakeRef,
++                            .lockedRef = flakeRef,
++                        }),
++                }};
++            }
++        }
++    }
++
+     auto attr = getCursor(*state, AutoCall::No);
+ 
+     auto attrPath = attr->getAttrPathStr();
+@@ -143,6 +204,14 @@ DerivedPathsWithInfo InstallableFlake::toDerivedPaths()
+ 
+ std::pair<Value *, PosIdx> InstallableFlake::toValue(EvalState & state, AutoCall autoCall)
+ {
++    if (niets::hasIets() && autoCall == AutoCall::No && !state.settings.restrictEval && !lockFlags.updateLockFile
++        && !lockFlags.writeLockFile && lockFlags.inputOverrides.empty() && !lockFlags.referenceLockFilePath
++        && (prefixes.empty() || prefixes.front().starts_with("packages.")) && !attrPaths.empty()) {
++        Value * v = state.allocValue();
++        auto spec = flakeRef.to_string() + "#" + *attrPaths.begin();
++        if (niets::tryEvalFlake(state, spec, *v))
++            return {v, noPos};
++    }
+     return {&getCursor(state, autoCall)->forceValue(), noPos};
+ }
+ 
