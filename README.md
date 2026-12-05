@@ -58,7 +58,18 @@ nix profile add github:<you>/niets
 ## Knobs
 
 - `NIETS_DISABLE=1`: skip `iets` and run official Nix directly.
-- `NIETS_TRACE_FALLBACK=1`: print when a command falls back to official Nix.
+- `IETS_WORKERS=N`: override eval worker thread count (default `min(cores, 4)`).
+
+## Benchmark
+
+Evaluating `nixos/modules/installer/cd-dvd/installation-cd-graphical-gnome.nix` (`nix eval --no-eval-cache --raw ...isoImage.drvPath`, median of 3 runs, 4 workers):
+
+| Implementation | Median |
+|---|---:|
+| Official Nix 2.36.0 (`NIETS_DISABLE=1`) | `6.37s` |
+| Niets (`IETS_CACHE=0`) | **`0.82s`** |
+| Standalone `iets` 0.3.0 (`IETS_CACHE=0`) | `0.78s` |
+| Standalone `iets` 0.3.0 (warm tracing cache) | `0.22s` |
 
 ## License
 
