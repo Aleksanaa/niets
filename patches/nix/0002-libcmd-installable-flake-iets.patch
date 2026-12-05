@@ -1,5 +1,5 @@
 diff --git a/src/libcmd/installable-flake.cc b/src/libcmd/installable-flake.cc
-index ac8e3b4..fbfb160 100644
+index ac8e3b4..dc030ac 100644
 --- a/src/libcmd/installable-flake.cc
 +++ b/src/libcmd/installable-flake.cc
 @@ -9,6 +9,10 @@
@@ -17,8 +17,8 @@ index ac8e3b4..fbfb160 100644
  {
      Activity act(*logger, lvlTalkative, actUnknown, fmt("evaluating derivation '%s'", what()));
  
-+    if (niets::hasIets() && !state->settings.restrictEval && !lockFlags.updateLockFile && !lockFlags.writeLockFile
-+        && lockFlags.inputOverrides.empty() && !lockFlags.referenceLockFilePath
++    if (niets::hasIets() && !state->settings.restrictEval && !lockFlags.recreateLockFile
++        && lockFlags.inputUpdates.empty() && lockFlags.inputOverrides.empty() && !lockFlags.referenceLockFilePath
 +        && (prefixes.empty() || prefixes.front().starts_with("packages.")) && !attrPaths.empty()) {
 +        auto storeUri = settings.storeUri.get().render();
 +        bool localDaemon = state->store->config.storeDir == "/nix/store"
@@ -81,8 +81,8 @@ index ac8e3b4..fbfb160 100644
  
  std::pair<Value *, PosIdx> InstallableFlake::toValue(EvalState & state, AutoCall autoCall)
  {
-+    if (niets::hasIets() && autoCall == AutoCall::No && !state.settings.restrictEval && !lockFlags.updateLockFile
-+        && !lockFlags.writeLockFile && lockFlags.inputOverrides.empty() && !lockFlags.referenceLockFilePath
++    if (niets::hasIets() && autoCall == AutoCall::No && !state.settings.restrictEval && !lockFlags.recreateLockFile
++        && lockFlags.inputUpdates.empty() && lockFlags.inputOverrides.empty() && !lockFlags.referenceLockFilePath
 +        && (prefixes.empty() || prefixes.front().starts_with("packages.")) && !attrPaths.empty()) {
 +        Value * v = state.allocValue();
 +        auto spec = flakeRef.to_string() + "#" + *attrPaths.begin();

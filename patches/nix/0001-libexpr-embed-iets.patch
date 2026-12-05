@@ -142,10 +142,10 @@ index 847bb21..54afb19 100644
 +)
 diff --git a/src/libexpr/niets-iets.cc b/src/libexpr/niets-iets.cc
 new file mode 100644
-index 0000000..a47839f
+index 0000000..2959559
 --- /dev/null
 +++ b/src/libexpr/niets-iets.cc
-@@ -0,0 +1,283 @@
+@@ -0,0 +1,318 @@
 +#include "nix/expr/niets-iets.hh"
 +
 +#include "nix/expr/attr-set.hh"
@@ -170,6 +170,14 @@ index 0000000..a47839f
 +    void (*mk_int)(void * ctx, void * dst, int64_t val);
 +    void (*mk_float)(void * ctx, void * dst, double val);
 +    int (*mk_string)(void * ctx, void * dst, const uint8_t * ptr, size_t len);
++    int (*mk_string_ctx)(
++        void * ctx,
++        void * dst,
++        const uint8_t * ptr,
++        size_t len,
++        const uint8_t * const * ctx_ptrs,
++        const size_t * ctx_lens,
++        size_t ctx_count);
 +    int (*mk_path)(void * ctx, void * dst, const uint8_t * ptr, size_t len);
 +    void * (*list_begin)(void * ctx, size_t len);
 +    void * (*list_elem)(void * ctx, void * list, size_t idx);
@@ -238,6 +246,32 @@ index 0000000..a47839f
 +    auto & state = *static_cast<EvalState *>(ctx);
 +    static_cast<Value *>(dst)->mkString(std::string_view(reinterpret_cast<const char *>(ptr), len), state.mem);
 +    return 0;
++}
++
++int sinkMkStringCtx(
++    void * ctx,
++    void * dst,
++    const uint8_t * ptr,
++    size_t len,
++    const uint8_t * const * ctx_ptrs,
++    const size_t * ctx_lens,
++    size_t ctx_count)
++{
++    if (len > 0 && std::memchr(ptr, '\0', len) != nullptr)
++        return 1;
++    auto & state = *static_cast<EvalState *>(ctx);
++    try {
++        NixStringContext context;
++        for (size_t i = 0; i < ctx_count; ++i) {
++            auto sv = std::string_view(reinterpret_cast<const char *>(ctx_ptrs[i]), ctx_lens[i]);
++            context.insert(NixStringContextElem::parse(sv));
++        }
++        static_cast<Value *>(dst)->mkString(
++            std::string_view(reinterpret_cast<const char *>(ptr), len), context, state.mem);
++        return 0;
++    } catch (...) {
++        return 1;
++    }
 +}
 +
 +int sinkMkPath(void * ctx, void * dst, const uint8_t * ptr, size_t len)
@@ -314,6 +348,7 @@ index 0000000..a47839f
 +        .mk_int = sinkMkInt,
 +        .mk_float = sinkMkFloat,
 +        .mk_string = sinkMkString,
++        .mk_string_ctx = sinkMkStringCtx,
 +        .mk_path = sinkMkPath,
 +        .list_begin = sinkListBegin,
 +        .list_elem = sinkListElem,
