@@ -203,6 +203,19 @@
             res=$(NIETS_DISABLE=1 nix eval --expr '20 + 22')
             test "$res" = "42"
 
+            echo "--- Cyclic values materialized successfully ---"
+            mkdir -p "$TMPDIR/cycle-flake"
+            cat > "$TMPDIR/cycle-flake/flake.nix" <<'EOF'
+            {
+              outputs = { self }: {
+                cycle = let x = { y = z; }; z = { x = x; }; in x;
+              };
+            }
+            EOF
+            res=$(IETS_CACHE=0 nix eval --impure \
+              "path:$TMPDIR/cycle-flake#cycle")
+            test "$res" = '{ y = { x = «repeated»; }; }'
+
             echo "--- Native official Nix commands ---"
             nix-store --version
             nix-daemon --version

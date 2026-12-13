@@ -1,9 +1,9 @@
 diff --git a/src/ffi.rs b/src/ffi.rs
 new file mode 100644
-index 0000000..0a1532e
+index 0000000..6bf293f
 --- /dev/null
 +++ b/src/ffi.rs
-@@ -0,0 +1,503 @@
+@@ -0,0 +1,560 @@
 +//! C FFI entry points for embedding `iets` inside `libnixexpr` (`niets`).
 +//!
 +//! Official Nix's CLI is completely untouched; `iets` is only invoked behind
@@ -77,6 +77,7 @@ index 0000000..0a1532e
 +    pub list_begin: unsafe extern "C" fn(ctx: *mut c_void, len: usize) -> *mut c_void,
 +    pub list_elem:
 +        unsafe extern "C" fn(ctx: *mut c_void, list: *mut c_void, idx: usize) -> *mut c_void,
++    pub list_alias: unsafe extern "C" fn(ctx: *mut c_void, dst: *mut c_void, list: *mut c_void),
 +    pub list_finish: unsafe extern "C" fn(ctx: *mut c_void, dst: *mut c_void, list: *mut c_void),
 +    pub list_abort: unsafe extern "C" fn(ctx: *mut c_void, list: *mut c_void),
 +    pub attrs_begin: unsafe extern "C" fn(ctx: *mut c_void, len: usize) -> *mut c_void,
@@ -86,8 +87,21 @@ index 0000000..0a1532e
 +        name_ptr: *const u8,
 +        name_len: usize,
 +    ) -> *mut c_void,
++    pub attrs_alias: unsafe extern "C" fn(ctx: *mut c_void, dst: *mut c_void, attrs: *mut c_void),
 +    pub attrs_finish: unsafe extern "C" fn(ctx: *mut c_void, dst: *mut c_void, attrs: *mut c_void),
 +    pub attrs_abort: unsafe extern "C" fn(ctx: *mut c_void, attrs: *mut c_void),
++}
++
++#[derive(Clone, Copy, PartialEq, Eq)]
++enum Container {
++    List,
++    Attrs,
++}
++
++struct Pending {
++    key: usize,
++    kind: Container,
++    handle: *mut c_void,
 +}
 +
 +unsafe fn emit_word(
@@ -95,6 +109,7 @@ index 0000000..0a1532e
 +    w: Word,
 +    sink: &NietsValueSink,
 +    dst: *mut c_void,
++    pending: &mut Vec<Pending>,
 +) -> bool {
 +    let Ok(w) = ev.force(w) else {
 +        return false;
@@ -186,40 +201,78 @@ index 0000000..0a1532e
 +        }
 +        View::List(l) => {
 +            let cells = l.cells();
++            let key = cells.as_ptr().addr();
++            if let Some(p) = pending
++                .iter()
++                .find(|p| p.key == key && p.kind == Container::List)
++            {
++                // SAFETY: `p.handle` is the builder this very list is being
++                // materialized into, and `dst` is valid `Value` storage. The
++                // sink records `dst` and copies the finished list into it.
++                unsafe { (sink.list_alias)(sink.ctx, dst, p.handle) };
++                return true;
++            }
 +            // SAFETY: caller guarantees valid sink callbacks.
 +            let list = unsafe { (sink.list_begin)(sink.ctx, cells.len()) };
 +            if list.is_null() {
 +                return false;
 +            }
++            pending.push(Pending {
++                key,
++                kind: Container::List,
++                handle: list,
++            });
 +            for (idx, cell) in cells.iter().enumerate() {
 +                let Ok(elem_word) = ev.force_cell(cell) else {
 +                    // SAFETY: releases the in-progress list builder on failure.
 +                    unsafe { (sink.list_abort)(sink.ctx, list) };
++                    pending.pop();
 +                    return false;
 +                };
 +                // SAFETY: `idx < cells.len()`.
 +                let elem_dst = unsafe { (sink.list_elem)(sink.ctx, list, idx) };
-+                if elem_dst.is_null() || !unsafe { emit_word(ev, elem_word, sink, elem_dst) } {
++                if elem_dst.is_null()
++                    || !unsafe { emit_word(ev, elem_word, sink, elem_dst, pending) }
++                {
 +                    // SAFETY: releases the in-progress list builder on failure.
 +                    unsafe { (sink.list_abort)(sink.ctx, list) };
++                    pending.pop();
 +                    return false;
 +                }
 +            }
++            pending.pop();
 +            // SAFETY: finishes and attaches the list to `dst`.
 +            unsafe { (sink.list_finish)(sink.ctx, dst, list) };
 +            true
 +        }
 +        View::Attrs(a) => {
 +            let attrs = a.attrs();
++            let key = attrs.as_ptr().addr();
++            if let Some(p) = pending
++                .iter()
++                .find(|p| p.key == key && p.kind == Container::Attrs)
++            {
++                // SAFETY: `p.handle` is the builder this very attrset is being
++                // materialized into, and `dst` is valid `Value` storage. The
++                // sink records `dst` and copies the finished attrset into it.
++                unsafe { (sink.attrs_alias)(sink.ctx, dst, p.handle) };
++                return true;
++            }
 +            // SAFETY: caller guarantees valid sink callbacks.
 +            let builder = unsafe { (sink.attrs_begin)(sink.ctx, attrs.len()) };
 +            if builder.is_null() {
 +                return false;
 +            }
++            pending.push(Pending {
++                key,
++                kind: Container::Attrs,
++                handle: builder,
++            });
 +            for attr in attrs {
 +                let Ok(val_word) = ev.force_cell(&attr.cell) else {
 +                    // SAFETY: releases the in-progress attrs builder on failure.
 +                    unsafe { (sink.attrs_abort)(sink.ctx, builder) };
++                    pending.pop();
 +                    return false;
 +                };
 +                let name = ev.interner.name(attr.sym);
@@ -227,12 +280,16 @@ index 0000000..0a1532e
 +                let val_dst = unsafe {
 +                    (sink.attrs_insert)(sink.ctx, builder, name.as_ptr(), name.len())
 +                };
-+                if val_dst.is_null() || !unsafe { emit_word(ev, val_word, sink, val_dst) } {
++                if val_dst.is_null()
++                    || !unsafe { emit_word(ev, val_word, sink, val_dst, pending) }
++                {
 +                    // SAFETY: releases the in-progress attrs builder on failure.
 +                    unsafe { (sink.attrs_abort)(sink.ctx, builder) };
++                    pending.pop();
 +                    return false;
 +                }
 +            }
++            pending.pop();
 +            // SAFETY: finishes and attaches the attrset to `dst`.
 +            unsafe { (sink.attrs_finish)(sink.ctx, dst, builder) };
 +            true
@@ -298,7 +355,7 @@ index 0000000..0a1532e
 +            };
 +            // SAFETY: caller guarantees `sink` and `dst` are valid for this call,
 +            // and we are back on the caller's thread (safe for Boehm GC).
-+            unsafe { emit_word(&mut ev_main, w, sink, dst) }
++            unsafe { emit_word(&mut ev_main, w, sink, dst, &mut Vec::new()) }
 +        } else {
 +            let mut ev = cfg.build();
 +            let args = EvalArgs {
@@ -312,7 +369,7 @@ index 0000000..0a1532e
 +                return false;
 +            };
 +            // SAFETY: caller guarantees `sink` and `dst` are valid for this call.
-+            unsafe { emit_word(&mut ev, w, sink, dst) }
++            unsafe { emit_word(&mut ev, w, sink, dst, &mut Vec::new()) }
 +        }
 +    }))
 +    .unwrap_or(false);

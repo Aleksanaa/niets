@@ -142,10 +142,10 @@ index 847bb21..54afb19 100644
 +)
 diff --git a/src/libexpr/niets-iets.cc b/src/libexpr/niets-iets.cc
 new file mode 100644
-index 0000000..2959559
+index 0000000..fa85a72
 --- /dev/null
 +++ b/src/libexpr/niets-iets.cc
-@@ -0,0 +1,318 @@
+@@ -0,0 +1,371 @@
 +#include "nix/expr/niets-iets.hh"
 +
 +#include "nix/expr/attr-set.hh"
@@ -158,6 +158,8 @@ index 0000000..2959559
 +#include <cstdint>
 +#include <cstring>
 +#include <string>
++#include <utility>
++#include <vector>
 +
 +#if NIETS_HAS_IETS
 +extern "C" {
@@ -181,10 +183,12 @@ index 0000000..2959559
 +    int (*mk_path)(void * ctx, void * dst, const uint8_t * ptr, size_t len);
 +    void * (*list_begin)(void * ctx, size_t len);
 +    void * (*list_elem)(void * ctx, void * list, size_t idx);
++    void (*list_alias)(void * ctx, void * dst, void * list);
 +    void (*list_finish)(void * ctx, void * dst, void * list);
 +    void (*list_abort)(void * ctx, void * list);
 +    void * (*attrs_begin)(void * ctx, size_t len);
 +    void * (*attrs_insert)(void * ctx, void * attrs, const uint8_t * name_ptr, size_t name_len);
++    void (*attrs_alias)(void * ctx, void * dst, void * attrs);
 +    void (*attrs_finish)(void * ctx, void * dst, void * attrs);
 +    void (*attrs_abort)(void * ctx, void * attrs);
 +};
@@ -218,6 +222,37 @@ index 0000000..2959559
 +namespace {
 +
 +using namespace nix;
++
++/**
++ * A `ListBuilder` that remembers the value slots that refer back to the list
++ * it is building. Nix values may be cyclic (a derivation output's `all` list
++ * contains the output attrset itself), and the sink cannot fill a cycle while
++ * the builder is still open. `list_alias` records such a slot; `sinkListFinish`
++ * copies the finished list into it, which turns the recorded slot into a real
++ * cycle in the `Value` graph.
++ */
++struct SinkListBuilder
++{
++    ListBuilder builder;
++    std::vector<Value *> aliases;
++
++    explicit SinkListBuilder(ListBuilder && b)
++        : builder(std::move(b))
++    {
++    }
++};
++
++/** The same for an attrset: `BindingsBuilder` plus the slots that refer to it. */
++struct SinkAttrsBuilder
++{
++    BindingsBuilder builder;
++    std::vector<Value *> aliases;
++
++    explicit SinkAttrsBuilder(BindingsBuilder && b)
++        : builder(std::move(b))
++    {
++    }
++};
 +
 +void sinkMkNull(void *, void * dst)
 +{
@@ -287,34 +322,42 @@ index 0000000..2959559
 +void * sinkListBegin(void * ctx, size_t len)
 +{
 +    auto & state = *static_cast<EvalState *>(ctx);
-+    return new ListBuilder(state.buildList(len));
++    return new SinkListBuilder(state.buildList(len));
 +}
 +
 +void * sinkListElem(void * ctx, void * list, size_t idx)
 +{
 +    auto & state = *static_cast<EvalState *>(ctx);
-+    auto & lb = *static_cast<ListBuilder *>(list);
++    auto & lb = *static_cast<SinkListBuilder *>(list);
 +    Value * elem = state.allocValue();
-+    lb[idx] = elem;
++    lb.builder[idx] = elem;
 +    return elem;
++}
++
++void sinkListAlias(void *, void * dst, void * list)
++{
++    static_cast<SinkListBuilder *>(list)->aliases.push_back(static_cast<Value *>(dst));
 +}
 +
 +void sinkListFinish(void *, void * dst, void * list)
 +{
-+    auto * lb = static_cast<ListBuilder *>(list);
-+    static_cast<Value *>(dst)->mkList(*lb);
++    auto * lb = static_cast<SinkListBuilder *>(list);
++    auto * out = static_cast<Value *>(dst);
++    out->mkList(lb->builder);
++    for (auto * alias : lb->aliases)
++        *alias = *out;
 +    delete lb;
 +}
 +
 +void sinkListAbort(void *, void * list)
 +{
-+    delete static_cast<ListBuilder *>(list);
++    delete static_cast<SinkListBuilder *>(list);
 +}
 +
 +void * sinkAttrsBegin(void * ctx, size_t len)
 +{
 +    auto & state = *static_cast<EvalState *>(ctx);
-+    return new BindingsBuilder(state.buildBindings(len));
++    return new SinkAttrsBuilder(state.buildBindings(len));
 +}
 +
 +void * sinkAttrsInsert(void * ctx, void * attrs, const uint8_t * name_ptr, size_t name_len)
@@ -322,21 +365,29 @@ index 0000000..2959559
 +    if (name_len > 0 && std::memchr(name_ptr, '\0', name_len) != nullptr)
 +        return nullptr;
 +    auto & state = *static_cast<EvalState *>(ctx);
-+    auto & bb = *static_cast<BindingsBuilder *>(attrs);
++    auto & bb = *static_cast<SinkAttrsBuilder *>(attrs);
 +    auto sym = state.symbols.create(std::string_view(reinterpret_cast<const char *>(name_ptr), name_len));
-+    return &bb.alloc(sym);
++    return &bb.builder.alloc(sym);
++}
++
++void sinkAttrsAlias(void *, void * dst, void * attrs)
++{
++    static_cast<SinkAttrsBuilder *>(attrs)->aliases.push_back(static_cast<Value *>(dst));
 +}
 +
 +void sinkAttrsFinish(void *, void * dst, void * attrs)
 +{
-+    auto * bb = static_cast<BindingsBuilder *>(attrs);
-+    static_cast<Value *>(dst)->mkAttrs(*bb);
++    auto * bb = static_cast<SinkAttrsBuilder *>(attrs);
++    auto * out = static_cast<Value *>(dst);
++    out->mkAttrs(bb->builder);
++    for (auto * alias : bb->aliases)
++        *alias = *out;
 +    delete bb;
 +}
 +
 +void sinkAttrsAbort(void *, void * attrs)
 +{
-+    delete static_cast<BindingsBuilder *>(attrs);
++    delete static_cast<SinkAttrsBuilder *>(attrs);
 +}
 +
 +NietsValueSink makeSink(EvalState & state)
@@ -352,10 +403,12 @@ index 0000000..2959559
 +        .mk_path = sinkMkPath,
 +        .list_begin = sinkListBegin,
 +        .list_elem = sinkListElem,
++        .list_alias = sinkListAlias,
 +        .list_finish = sinkListFinish,
 +        .list_abort = sinkListAbort,
 +        .attrs_begin = sinkAttrsBegin,
 +        .attrs_insert = sinkAttrsInsert,
++        .attrs_alias = sinkAttrsAlias,
 +        .attrs_finish = sinkAttrsFinish,
 +        .attrs_abort = sinkAttrsAbort,
 +    };
