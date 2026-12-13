@@ -142,10 +142,10 @@ index 847bb21..54afb19 100644
 +)
 diff --git a/src/libexpr/niets-iets.cc b/src/libexpr/niets-iets.cc
 new file mode 100644
-index 0000000..fa85a72
+index 0000000..4ac4327
 --- /dev/null
 +++ b/src/libexpr/niets-iets.cc
-@@ -0,0 +1,371 @@
+@@ -0,0 +1,432 @@
 +#include "nix/expr/niets-iets.hh"
 +
 +#include "nix/expr/attr-set.hh"
@@ -153,11 +153,14 @@ index 0000000..fa85a72
 +#include "nix/expr/eval.hh"
 +#include "nix/store/globals.hh"
 +#include "nix/util/canon-path.hh"
++#include "nix/util/logging.hh"
 +#include "nix/util/source-path.hh"
 +
 +#include <cstdint>
 +#include <cstring>
++#include <mutex>
 +#include <string>
++#include <string_view>
 +#include <utility>
 +#include <vector>
 +
@@ -193,30 +196,46 @@ index 0000000..fa85a72
 +    void (*attrs_abort)(void * ctx, void * attrs);
 +};
 +
++/**
++ * Callback table for the messages `iets` emits while evaluating. `level` is
++ * `0` for a `trace:` line (sent whole), `1` for an `evaluation warning:`
++ * message, and `2` for a `warning:` message (both sent with the prefix
++ * removed), matching Nix's own `builtins.trace`, `builtins.warn`, and `warn`.
++ */
++struct NietsLog
++{
++    void * ctx;
++    void (*message)(void * ctx, int level, const uint8_t * ptr, size_t len);
++};
++
 +const char * niets_iets_version(void);
 +int niets_eval_file(
 +    const char * path,
 +    int pure,
 +    const char * system,
 +    const NietsValueSink * sink,
++    const NietsLog * log,
 +    void * dst);
 +int niets_eval_expr(
 +    const char * expr,
 +    int pure,
 +    const char * system,
 +    const NietsValueSink * sink,
++    const NietsLog * log,
 +    void * dst);
 +int niets_eval_flake(
 +    const char * installable,
 +    int pure,
 +    const char * system,
 +    const NietsValueSink * sink,
++    const NietsLog * log,
 +    void * dst);
 +int niets_instantiate_build(
 +    int argc,
 +    const char * const * argv,
 +    void (*on_drv)(void * ctx, const uint8_t * ptr, size_t len),
-+    void * ctx);
++    void * ctx,
++    const NietsLog * log);
 +}
 +
 +namespace {
@@ -414,6 +433,44 @@ index 0000000..fa85a72
 +    };
 +}
 +
++/**
++ * Print one message `iets` emitted through Nix's logger, so `--log-format`,
++ * `--show-trace`, and `json-log-path` behave as they do on the C++ evaluator.
++ * A host may run several evaluations in parallel; the logger is global.
++ */
++std::mutex logMutex;
++
++void sinkMessage(void *, int level, const uint8_t * ptr, size_t len)
++{
++    try {
++        std::string msg(reinterpret_cast<const char *>(ptr), len);
++        std::lock_guard<std::mutex> lock(logMutex);
++        switch (level) {
++        case 1:
++            logWarning(ErrorInfo{
++                .level = lvlWarn,
++                .msg = HintFmt(msg),
++                .isFromExpr = true,
++                .noIndent = msg.starts_with('\n'),
++            });
++            break;
++        case 2:
++            logger->warn(msg);
++            break;
++        default:
++            printError("%s", msg);
++            break;
++        }
++    } catch (...) {
++        // A message must never unwind across the FFI boundary.
++    }
++}
++
++NietsLog makeLog()
++{
++    return NietsLog{.ctx = nullptr, .message = sinkMessage};
++}
++
 +} // namespace
 +#endif
 +
@@ -448,7 +505,8 @@ index 0000000..fa85a72
 +    auto pathStr = localPath->string();
 +    auto sys = settings.thisSystem.get();
 +    auto sink = makeSink(state);
-+    return niets_eval_file(pathStr.c_str(), state.settings.pureEval ? 1 : 0, sys.c_str(), &sink, &v) == 0;
++    auto log = makeLog();
++    return niets_eval_file(pathStr.c_str(), state.settings.pureEval ? 1 : 0, sys.c_str(), &sink, &log, &v) == 0;
 +#else
 +    (void) state;
 +    (void) path;
@@ -465,7 +523,8 @@ index 0000000..fa85a72
 +    std::string exprStr(expr);
 +    auto sys = settings.thisSystem.get();
 +    auto sink = makeSink(state);
-+    return niets_eval_expr(exprStr.c_str(), state.settings.pureEval ? 1 : 0, sys.c_str(), &sink, &v) == 0;
++    auto log = makeLog();
++    return niets_eval_expr(exprStr.c_str(), state.settings.pureEval ? 1 : 0, sys.c_str(), &sink, &log, &v) == 0;
 +#else
 +    (void) state;
 +    (void) expr;
@@ -482,7 +541,8 @@ index 0000000..fa85a72
 +    std::string instStr(installable);
 +    auto sys = settings.thisSystem.get();
 +    auto sink = makeSink(state);
-+    return niets_eval_flake(instStr.c_str(), state.settings.pureEval ? 1 : 0, sys.c_str(), &sink, &v) == 0;
++    auto log = makeLog();
++    return niets_eval_flake(instStr.c_str(), state.settings.pureEval ? 1 : 0, sys.c_str(), &sink, &log, &v) == 0;
 +#else
 +    (void) state;
 +    (void) installable;
@@ -506,8 +566,9 @@ index 0000000..fa85a72
 +        out.emplace_back(reinterpret_cast<const char *>(ptr), len);
 +    };
 +
++    auto log = makeLog();
 +    outDrvs.clear();
-+    return niets_instantiate_build(static_cast<int>(cargs.size()), cargs.data(), onDrv, &outDrvs) == 0
++    return niets_instantiate_build(static_cast<int>(cargs.size()), cargs.data(), onDrv, &outDrvs, &log) == 0
 +        && !outDrvs.empty();
 +#else
 +    (void) args;

@@ -216,6 +216,43 @@
               "path:$TMPDIR/cycle-flake#cycle")
             test "$res" = '{ y = { x = «repeated»; }; }'
 
+            echo "--- Trace and evaluation warnings from the iets evaluator ---"
+            mkdir -p "$TMPDIR/trace-flake"
+            cat > "$TMPDIR/trace-flake/flake.nix" <<'EOF'
+            {
+              outputs = { self }: {
+                x = builtins.trace "flake-trace" (builtins.warn "flake-warn" 42);
+                multiline = builtins.trace "trace-line1\ntrace-line2"
+                  (builtins.warn "warn-line1\nwarn-line2" 42);
+              };
+            }
+            EOF
+            res=$(IETS_CACHE=0 nix eval --impure \
+              "path:$TMPDIR/trace-flake#x" 2> "$TMPDIR/trace.err")
+            test "$res" = "42"
+            cat "$TMPDIR/trace.err"
+            grep -q "trace: flake-trace" "$TMPDIR/trace.err"
+            grep -q "evaluation warning: flake-warn" "$TMPDIR/trace.err"
+
+            echo "--- Trace and warnings keep Nix's internal-json format ---"
+            IETS_CACHE=0 nix eval --log-format internal-json --impure \
+              "path:$TMPDIR/trace-flake#x" > /dev/null 2> "$TMPDIR/trace-json.err"
+            cat "$TMPDIR/trace-json.err"
+            grep -q '"msg":"trace: flake-trace"' "$TMPDIR/trace-json.err"
+            grep -q '"raw_msg":"flake-warn"' "$TMPDIR/trace-json.err"
+
+            echo "--- Multi-line trace and evaluation warning formatting ---"
+            res=$(IETS_CACHE=0 nix eval --impure \
+              "path:$TMPDIR/trace-flake#multiline" 2> "$TMPDIR/multiline.err")
+            test "$res" = "42"
+            cat "$TMPDIR/multiline.err"
+            # A trace prints its continuation lines unindented.
+            grep -qx "trace: trace-line1" "$TMPDIR/multiline.err"
+            grep -qx "trace-line2" "$TMPDIR/multiline.err"
+            # An evaluation warning indents them under "evaluation warning: ".
+            grep -qx "evaluation warning: warn-line1" "$TMPDIR/multiline.err"
+            grep -qx "                    warn-line2" "$TMPDIR/multiline.err"
+
             echo "--- Native official Nix commands ---"
             nix-store --version
             nix-daemon --version
