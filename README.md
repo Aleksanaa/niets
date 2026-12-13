@@ -1,6 +1,6 @@
 # Niets
 
-Nix 2.36.0 with [iets](https://github.com/numtide/iets) 0.3.0 wired in behind the scenes.
+Nix 2.36.0 with [iets](https://github.com/numtide/iets) 0.4.1 wired in behind the scenes.
 
 ## Replace your Nix
 
@@ -62,7 +62,7 @@ nix profile add github:<you>/niets
 
 ## Benchmark
 
-Evaluating `nixos/modules/installer/cd-dvd/installation-cd-graphical-gnome.nix` (`nix eval --no-eval-cache --raw ...isoImage.drvPath`, median of 3 runs, 4 workers):
+Evaluating `nixos/modules/installer/cd-dvd/installation-cd-graphical-gnome.nix` (`nix eval --no-eval-cache --raw ...isoImage.drvPath`, median of 3 runs, 4 workers). The numbers below were measured with iets 0.3.0:
 
 | Implementation | Median |
 |---|---:|

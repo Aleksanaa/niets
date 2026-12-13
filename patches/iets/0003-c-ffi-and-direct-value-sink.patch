@@ -1,6 +1,6 @@
 diff --git a/src/ffi.rs b/src/ffi.rs
 new file mode 100644
-index 0000000..b3cb4bf
+index 0000000..0a1532e
 --- /dev/null
 +++ b/src/ffi.rs
 @@ -0,0 +1,503 @@

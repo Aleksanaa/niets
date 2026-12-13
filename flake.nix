@@ -1,5 +1,5 @@
 {
-  description = "Niets: Nix 2.36.0 with embedded iets 0.3.0 Rust evaluator";
+  description = "Niets: Nix 2.36.0 with embedded iets 0.4.1 Rust evaluator";
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
@@ -9,7 +9,7 @@
       flake = false;
     };
     iets-src = {
-      url = "github:numtide/iets/v0.3.0";
+      url = "github:numtide/iets/v0.4.1";
       flake = false;
     };
   };
@@ -181,12 +181,12 @@
             ver=$(nix --version)
             echo "$ver"
             echo "$ver" | grep -q "Niets"
-            echo "$ver" | grep -q "iets 0.3.0"
+            echo "$ver" | grep -q "iets 0.4.1"
             echo "$ver" | grep -q "2.36.0"
 
             echo "--- JSON version ---"
             nix version --json | tee version.json
-            test "$(jq -r .libraries.iets version.json)" = "0.3.0"
+            test "$(jq -r .libraries.iets version.json)" = "0.4.1"
 
             echo "--- Accelerated eval via iets ---"
             res=$(nix eval --expr '1 + 2')

@@ -1,5 +1,5 @@
 diff --git a/src/cli/classic/nix.rs b/src/cli/classic/nix.rs
-index d529444..f47a6ab 100644
+index 1b0a10d..28117e0 100644
 --- a/src/cli/classic/nix.rs
 +++ b/src/cli/classic/nix.rs
 @@ -344,6 +344,59 @@ fn eval_run(ev: &mut Evaluator, n: &Nix) -> error::Result<Vec<u8>> {
