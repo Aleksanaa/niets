@@ -25,6 +25,9 @@ let
 
   nixComponents = basePackageSets.nixComponents.overrideScope (
     final: prev: {
+      # Upstream Nix 2.36.x's packaging/dependencies.nix pins pkgs.boost189, which
+      # was removed from nixpkgs.
+      boost = pkgs.nixDependencies.boost;
       nix-expr = prev.nix-expr.overrideAttrs (old: {
         buildInputs = (old.buildInputs or [ ]) ++ [ iets-lib ];
         mesonFlags = (old.mesonFlags or [ ]) ++ [ "-Diets=enabled" ];

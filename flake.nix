@@ -5,7 +5,7 @@
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
     crane.url = "github:ipetkov/crane";
     nix-src = {
-      url = "github:NixOS/nix/2.36.0";
+      url = "github:NixOS/nix/2.36.1";
       flake = false;
     };
     iets-src = {
