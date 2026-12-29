@@ -44,10 +44,10 @@ index 7334b42..b79ce7d 100644
    'primops.hh',
 diff --git a/src/libexpr/include/nix/expr/niets-iets.hh b/src/libexpr/include/nix/expr/niets-iets.hh
 new file mode 100644
-index 0000000..adf6d19
+index 0000000..276b360
 --- /dev/null
 +++ b/src/libexpr/include/nix/expr/niets-iets.hh
-@@ -0,0 +1,52 @@
+@@ -0,0 +1,64 @@
 +#pragma once
 +///@file
 +
@@ -88,6 +88,18 @@ index 0000000..adf6d19
 + * serialization. Returns true on success, false to fall back to libnixexpr.
 + */
 +bool tryEvalFlake(EvalState & state, std::string_view installable, Value & v);
++
++/**
++ * Evaluate a locked local flake installable (`DIR#attr`) and apply a Nix
++ * function expression to its value using the embedded iets evaluator, so only
++ * the values the function demands are forced. Returns true on success, false
++ * to fall back to libnixexpr.
++ */
++bool tryEvalFlakeApply(
++    EvalState & state,
++    std::string_view installable,
++    std::string_view applyExpr,
++    Value & v);
 +
 +/**
 + * Evaluate `nix build` installables via the embedded iets parallel evaluator
@@ -142,10 +154,10 @@ index 847bb21..54afb19 100644
 +)
 diff --git a/src/libexpr/niets-iets.cc b/src/libexpr/niets-iets.cc
 new file mode 100644
-index 0000000..2959559
+index 0000000..9b7d833
 --- /dev/null
 +++ b/src/libexpr/niets-iets.cc
-@@ -0,0 +1,318 @@
+@@ -0,0 +1,355 @@
 +#include "nix/expr/niets-iets.hh"
 +
 +#include "nix/expr/attr-set.hh"
@@ -204,6 +216,13 @@ index 0000000..2959559
 +    void * dst);
 +int niets_eval_flake(
 +    const char * installable,
++    int pure,
++    const char * system,
++    const NietsValueSink * sink,
++    void * dst);
++int niets_eval_flake_apply(
++    const char * installable,
++    const char * apply,
 +    int pure,
 +    const char * system,
 +    const NietsValueSink * sink,
@@ -433,6 +452,36 @@ index 0000000..2959559
 +#else
 +    (void) state;
 +    (void) installable;
++    (void) v;
++    return false;
++#endif
++}
++
++bool tryEvalFlakeApply(
++    EvalState & state,
++    std::string_view installable,
++    std::string_view applyExpr,
++    Value & v)
++{
++#if NIETS_HAS_IETS
++    if (state.settings.restrictEval)
++        return false;
++    std::string instStr(installable);
++    std::string applyStr(applyExpr);
++    auto sys = settings.thisSystem.get();
++    auto sink = makeSink(state);
++    return niets_eval_flake_apply(
++               instStr.c_str(),
++               applyStr.c_str(),
++               state.settings.pureEval ? 1 : 0,
++               sys.c_str(),
++               &sink,
++               &v)
++        == 0;
++#else
++    (void) state;
++    (void) installable;
++    (void) applyExpr;
 +    (void) v;
 +    return false;
 +#endif
