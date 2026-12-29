@@ -1,9 +1,9 @@
 diff --git a/src/ffi.rs b/src/ffi.rs
 new file mode 100644
-index 0000000..b3cb4bf
+index 0000000..c496d62
 --- /dev/null
 +++ b/src/ffi.rs
-@@ -0,0 +1,503 @@
+@@ -0,0 +1,569 @@
 +//! C FFI entry points for embedding `iets` inside `libnixexpr` (`niets`).
 +//!
 +//! Official Nix's CLI is completely untouched; `iets` is only invoked behind
@@ -25,7 +25,7 @@ index 0000000..b3cb4bf
 +
 +use crate::api::{self, EvalArgs, Input, MAIN_STACK};
 +use crate::cli::classic;
-+use crate::eval::{EvalConfig, Evaluator};
++use crate::eval::{EvalConfig, Evaluator, Pos};
 +use crate::runtime::value::Value as View;
 +use crate::runtime::{Ctx, Word};
 +use crate::session::{self, Session};
@@ -241,8 +241,20 @@ index 0000000..b3cb4bf
 +    }
 +}
 +
++fn apply_expr(ev: &mut Evaluator, w: Word, apply: Option<&str>) -> Option<Word> {
++    match apply {
++        Some(expr) => {
++            let cwd = api::cwd();
++            let f = ev.eval_string(expr, &cwd).ok()?;
++            ev.call1(f, w, Pos::NONE).ok()
++        }
++        None => Some(w),
++    }
++}
++
 +unsafe fn eval_input_into_sink(
 +    input: Input,
++    apply: Option<String>,
 +    pure: bool,
 +    system: Option<&str>,
 +    use_parallel: bool,
@@ -281,6 +293,7 @@ index 0000000..b3cb4bf
 +            let workers = parallel::default_workers();
 +            let mut ev_main = cfg.build();
 +            let ev_par = ev_main.clone();
++            let apply_par = apply.clone();
 +            let Some(w) = parallel::try_run(workers, ev_par, move |ev| {
 +                let args = EvalArgs {
 +                    input: Some(input),
@@ -290,6 +303,7 @@ index 0000000..b3cb4bf
 +                    ..EvalArgs::new()
 +                };
 +                let w = api::evaluate(ev, args).ok()?;
++                let w = apply_expr(ev, w, apply_par.as_deref())?;
 +                ev.force_deep(w).ok()
 +            })
 +            .ok()
@@ -309,6 +323,9 @@ index 0000000..b3cb4bf
 +                ..EvalArgs::new()
 +            };
 +            let Ok(w) = api::evaluate(&mut ev, args) else {
++                return false;
++            };
++            let Some(w) = apply_expr(&mut ev, w, apply.as_deref()) else {
 +                return false;
 +            };
 +            // SAFETY: caller guarantees `sink` and `dst` are valid for this call.
@@ -348,6 +365,7 @@ index 0000000..b3cb4bf
 +    unsafe {
 +        eval_input_into_sink(
 +            Input::File(argv::encode(path_os)),
++            None,
 +            pure != 0,
 +            sys_str,
 +            false,
@@ -387,6 +405,7 @@ index 0000000..b3cb4bf
 +    unsafe {
 +        eval_input_into_sink(
 +            Input::Expr(expr_str.to_owned()),
++            None,
 +            pure != 0,
 +            sys_str,
 +            false,
@@ -427,6 +446,53 @@ index 0000000..b3cb4bf
 +    unsafe {
 +        eval_input_into_sink(
 +            Input::Flake(inst_str.to_owned()),
++            None,
++            pure != 0,
++            sys_str,
++            true,
++            &*sink,
++            dst,
++        )
++    }
++}
++
++/// Evaluates a locked local flake installable (`DIR#attr`), applies a Nix
++/// function expression to its value inside `iets`, and writes the result to
++/// `dst` through `sink`. Returns `0` on success or `1` to fall back.
++///
++/// # Safety
++/// `installable`, `apply`, `sink`, and `dst` must be non-null and valid;
++/// `system` may be null.
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn niets_eval_flake_apply(
++    installable: *const c_char,
++    apply: *const c_char,
++    pure: c_int,
++    system: *const c_char,
++    sink: *const NietsValueSink,
++    dst: *mut c_void,
++) -> c_int {
++    if installable.is_null() || apply.is_null() || sink.is_null() || dst.is_null() {
++        return 1;
++    }
++    // SAFETY: caller guarantees valid C strings and sink pointer.
++    let Ok(inst_str) = (unsafe { CStr::from_ptr(installable) }).to_str() else {
++        return 1;
++    };
++    let Ok(apply_str) = (unsafe { CStr::from_ptr(apply) }).to_str() else {
++        return 1;
++    };
++    let sys_str = if system.is_null() {
++        None
++    } else {
++        // SAFETY: caller guarantees valid C string when non-null.
++        unsafe { CStr::from_ptr(system) }.to_str().ok()
++    };
++    // SAFETY: `sink` checked non-null above.
++    unsafe {
++        eval_input_into_sink(
++            Input::Flake(inst_str.to_owned()),
++            Some(apply_str.to_owned()),
 +            pure != 0,
 +            sys_str,
 +            true,

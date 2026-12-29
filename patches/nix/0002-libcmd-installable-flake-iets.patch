@@ -1,5 +1,22 @@
+diff --git a/src/libcmd/include/nix/cmd/installable-flake.hh b/src/libcmd/include/nix/cmd/installable-flake.hh
+index b80145c..12f6394 100644
+--- a/src/libcmd/include/nix/cmd/installable-flake.hh
++++ b/src/libcmd/include/nix/cmd/installable-flake.hh
+@@ -62,6 +62,12 @@ struct InstallableFlake : InstallableValue
+ 
+     std::pair<Value *, PosIdx> toValue(EvalState & state, AutoCall autoCall) override;
+ 
++    /**
++     * Evaluate this flake's output value with `apply` applied inside the
++     * embedded iets evaluator, so only demanded values are forced.
++     */
++    bool tryEvalIetsApply(EvalState & state, std::string_view apply, Value & v);
++
+     /**
+      * Get a cursor to every attrpath in getActualAttrPaths() that
+      * exists. However if none exists, throw an exception.
 diff --git a/src/libcmd/installable-flake.cc b/src/libcmd/installable-flake.cc
-index ac8e3b4..dc030ac 100644
+index ac8e3b4..8452e26 100644
 --- a/src/libcmd/installable-flake.cc
 +++ b/src/libcmd/installable-flake.cc
 @@ -9,6 +9,10 @@
@@ -77,7 +94,7 @@ index ac8e3b4..dc030ac 100644
      auto attr = getCursor(*state, AutoCall::No);
  
      auto attrPath = attr->getAttrPathStr();
-@@ -143,6 +204,14 @@ DerivedPathsWithInfo InstallableFlake::toDerivedPaths()
+@@ -143,9 +204,27 @@ DerivedPathsWithInfo InstallableFlake::toDerivedPaths()
  
  std::pair<Value *, PosIdx> InstallableFlake::toValue(EvalState & state, AutoCall autoCall)
  {
@@ -92,3 +109,58 @@ index ac8e3b4..dc030ac 100644
      return {&getCursor(state, autoCall)->forceValue(), noPos};
  }
  
++bool InstallableFlake::tryEvalIetsApply(EvalState & state, std::string_view apply, Value & v)
++{
++    if (!niets::hasIets() || state.settings.restrictEval || lockFlags.recreateLockFile
++        || !lockFlags.inputUpdates.empty() || !lockFlags.inputOverrides.empty() || lockFlags.referenceLockFilePath
++        || !(prefixes.empty() || prefixes.front().starts_with("packages.")) || attrPaths.empty())
++        return false;
++    auto spec = flakeRef.to_string() + "#" + *attrPaths.begin();
++    return niets::tryEvalFlakeApply(state, spec, apply, v);
++}
++
+ std::vector<ref<eval_cache::AttrCursor>> InstallableFlake::getCursors(EvalState & state, AutoCall)
+ {
+     auto evalCache = openEvalCache(state, getLockedFlake());
+diff --git a/src/nix/eval.cc b/src/nix/eval.cc
+index e9ee328..0781859 100644
+--- a/src/nix/eval.cc
++++ b/src/nix/eval.cc
+@@ -1,4 +1,5 @@
+ #include "nix/cmd/command-installable-value.hh"
++#include "nix/cmd/installable-flake.hh"
+ #include "nix/main/common-args.hh"
+ #include "nix/main/shared.hh"
+ #include "nix/store/store-api.hh"
+@@ -67,10 +68,29 @@ struct CmdEval : MixJSON, InstallableValueCommand, MixReadOnlyOption
+ 
+         auto state = getEvalState();
+ 
+-        auto [v, pos] = installable->toValue(*state, AutoCall::No);
+-        NixStringContext context;
++        Value * v;
++        PosIdx pos = noPos;
++        bool applied = false;
+ 
+         if (apply) {
++            if (auto * flake = dynamic_cast<InstallableFlake *>(installable.get())) {
++                auto * vIets = state->allocValue();
++                if (flake->tryEvalIetsApply(*state, *apply, *vIets)) {
++                    v = vIets;
++                    applied = true;
++                }
++            }
++        }
++
++        if (!applied) {
++            auto [vValue, posValue] = installable->toValue(*state, AutoCall::No);
++            v = vValue;
++            pos = posValue;
++        }
++
++        NixStringContext context;
++
++        if (apply && !applied) {
+             auto vApply = state->allocValue();
+             state->eval(state->parseExprFromString(*apply, state->rootPath(".")), *vApply);
+             auto vRes = state->allocValue();
